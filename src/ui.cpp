@@ -1,4 +1,4 @@
-// The game's menus in RmlUi: the settings page and frame rate counter
+// The game's menus in RmlUi: the pause menu and frame rate counter
 // (context 0, src/settings_menu.zig) and the F1 debug menu (context 1,
 // src/debug_menu.zig). SDL3's events in (RmlUi's SDL platform backend), its
 // GL3 renderer in GL ES 3 mode out, into ANGLE's context over the window after
@@ -16,6 +16,53 @@ public:
     bool LogMessage(Rml::Log::Type type, const Rml::String& message) override {
         if (type <= Rml::Log::LT_WARNING) fprintf(stderr, "[UI] %s\n", message.c_str());
         return true;
+    }
+};
+
+// Bar graphs (ui_bars): pixels kept here, uploaded in ui_frame.
+enum { graph_w = 256, graph_h = 64 };
+struct Graph { Rml::String id; int w = 0; GLuint tex = 0; bool dirty = false; uint32_t px[graph_w * graph_h]; };
+static Graph graphs[2];
+
+// The graph called `id`, taken with width w (1..graph_w) the first time; 0 only finds.
+static Graph* graph(const Rml::String& id, int w) {
+    for (Graph& g : graphs)
+        if (g.id == id) return &g;
+    for (Graph& g : graphs)
+        if (g.id.empty() && w > 0 && w <= graph_w) {
+            g.id = id, g.w = w;
+            return &g;
+        }
+    return nullptr;
+}
+
+extern "C" unsigned char* ui_png(const char* path, int* w, int* h); // ui.zig: premultiplied RGBA; free()
+
+// Texture sources "graph:<id>" are the bar graphs, *.png decoded in Zig (the
+// controller picture); anything else as RmlUi's GL3 renderer loads it.
+class Renderer : public RenderInterface_GL3 {
+public:
+    Rml::TextureHandle LoadTexture(Rml::Vector2i& dims, const Rml::String& source) override {
+        if (source.size() > 4 && source.compare(source.size() - 4, 4, ".png") == 0) {
+            unsigned char* px = ui_png(source.c_str(), &dims.x, &dims.y);
+            if (!px) return {};
+            Rml::TextureHandle t = GenerateTexture({px, (size_t)dims.x * dims.y * 4}, dims);
+            free(px);
+            return t;
+        }
+        if (source.rfind("graph:", 0) != 0) return RenderInterface_GL3::LoadTexture(dims, source);
+        Graph* g = graph(source.substr(6), 0);
+        if (!g) return {};
+        glGenTextures(1, &g->tex);
+        glBindTexture(GL_TEXTURE_2D, g->tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g->w, graph_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g->px);
+        g->dirty = false;
+        dims = {g->w, graph_h};
+        return (Rml::TextureHandle)g->tex;
     }
 };
 
@@ -52,9 +99,22 @@ public:
 };
 static Listeners listeners;
 
+// The pause menu hides each settings row's help; the focused row's shows in #desc.
+class FocusHelp : public Rml::EventListener {
+public:
+    void ProcessEvent(Rml::Event& e) override {
+        Rml::Element* desc = byId("desc");
+        if (!desc) return;
+        Rml::Element* row = e.GetTargetElement()->Closest(".setting");
+        Rml::Element* help = row ? row->QuerySelector(".help") : nullptr;
+        desc->SetInnerRML(help ? help->GetInnerRML() : "");
+    }
+};
+static FocusHelp focus_help;
+
 extern "C" bool ui_init(SDL_Window* w) {
     window = w;
-    renderer = new RenderInterface_GL3(); // compiles its shaders: the GL context must be current
+    renderer = new Renderer(); // compiles its shaders: the GL context must be current
     if (!*renderer) return false;
     Rml::SetSystemInterface(new System(w));
     Rml::SetFileInterface(&files);
@@ -68,6 +128,7 @@ extern "C" bool ui_init(SDL_Window* w) {
 
 extern "C" bool ui_load(int i, const char* path) {
     doc[i] = ctx[i]->LoadDocument(path);
+    if (doc[i] && i == 0) doc[i]->AddEventListener(Rml::EventId::Focus, &focus_help, true);
     return doc[i] != nullptr;
 }
 
@@ -105,9 +166,9 @@ extern "C" void ui_blur(int i) {
     if (doc[i]) doc[i]->Focus();
 }
 
-// ── Controller: bits up, down, left, right (d-pad or stick), A, B = 1, 2, 4,
-// 8, 16, 32. Moves repeat while held; the first one focuses the first control.
-// A clicks. Returns the buttons newly down (B closes, in Zig).
+// ── Controller: bits up, down, left, right (d-pad or stick), A, B, LB, RB = 1, 2, 4,
+// 8, 16, 32, 64, 128. Moves repeat while held; the first one focuses the first control.
+// A clicks. Returns the buttons newly down (B, LB and RB are Zig's).
 extern "C" int ui_pad(int i, int b) {
     static int held;
     static Uint64 next_repeat;
@@ -130,26 +191,74 @@ extern "C" int ui_pad(int i, int b) {
 }
 
 // Focus the first control, with the focus ring (the page just opened: lay it
-// out first, its controls were hidden).
+// out first, its controls were hidden, and fit its picture, which moves them).
 extern "C" void ui_focus_first(int i) {
     if (!doc[i]) return;
+    ctx[i]->Update();
+    fitPictures(ctx[i]);
     ctx[i]->Update();
     doc[i]->Focus();
     focusFirst(i);
 }
 
-// A bar graph in element `id`: n bars (made the first time), bar k is
-// v[(at + k) % n] / max of its height.
+// Focus element `id`, with the focus ring (laid out first: it may have just been shown).
+extern "C" void ui_focus(int i, const char* id) {
+    if (!doc[i]) return;
+    ctx[i]->Update();
+    if (Rml::Element* el = doc[i]->GetElementById(id)) el->Focus(true);
+}
+
+// A bar graph `id`: n bars (at most graph_w), bar k is v[(at + k) % n] / max of
+// its height, drawn into a texture its element shows (`decorator:
+// image(graph:<id>)`; Renderer::LoadTexture). It used to be an element a bar:
+// 240 re-laid out and re-meshed every frame, each mesh new GL buffers, which
+// ANGLE's D3D11 backend makes and first draws at about 30 us apiece: 10 ms a
+// frame with the debug menu open, half the shown frame rate.
 extern "C" void ui_bars(const char* id, const float* v, int n, int at, float max) {
-    Rml::Element* el = byId(id);
-    if (!el) return;
-    while (el->GetNumChildren() < n) {
-        Rml::Element* bar = el->AppendChild(el->GetOwnerDocument()->CreateElement("div"));
-        bar->SetProperty(Rml::PropertyId::Width, Rml::Property(100.f / n, Rml::Unit::PERCENT));
-        bar->SetProperty(Rml::PropertyId::Left, Rml::Property(100.f * (el->GetNumChildren() - 1) / n, Rml::Unit::PERCENT));
+    Graph* g = graph(id, n);
+    if (!g) return;
+    for (int k = 0; k < g->w; k++) {
+        int h = int(Rml::Math::Clamp(v[(at + k) % n] / max, 0.f, 1.f) * graph_h + 0.5f);
+        for (int y = 0; y < graph_h; y++) g->px[y * g->w + k] = y >= graph_h - h ? 0xFF4BA8D4u : 0; // RGBA #d4a84b, row 0 the top
     }
-    for (int k = 0; k < n; k++)
-        el->GetChild(k)->SetProperty(Rml::PropertyId::Height, Rml::Property(Rml::Math::Clamp(v[(at + k) % n] / max, 0.f, 1.f) * 100.f, Rml::Unit::PERCENT));
+    g->dirty = true;
+}
+
+// What is shown, for the test harness: a line per element that has an id or text of its own
+// or takes the focus, its fields split by tabs: context, id, tag, classes, box (x y w h, px),
+// what of the window it may show in (x y w h), px its content is wider than it, focusable,
+// focus (1, or 2 with the ring), text.
+static void dump(int i, Rml::Element* e, Rml::String& out) {
+    if (!e->IsVisible()) return;
+    Rml::String text;
+    for (int k = 0; k < e->GetNumChildren(true); k++)
+        if (auto t = rmlui_dynamic_cast<Rml::ElementText*>(e->GetChild(k))) text += t->GetText();
+    if (e->GetTagName() == "input") text = e->GetAttribute<Rml::String>("value", "");
+    for (char& c : text)
+        if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+    text = Rml::StringUtilities::StripWhitespace(text);
+    const bool stop = e->GetComputedValues().tab_index() == Rml::Style::TabIndex::Auto;
+    if (!e->GetId().empty() || !text.empty() || stop) {
+        const auto p = e->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const auto s = e->GetBox().GetSize(Rml::BoxArea::Border);
+        const auto d = ctx[i]->GetDimensions();
+        Rml::Rectanglei clip = Rml::Rectanglei::FromSize(d);
+        Rml::Rectanglei r;
+        if (Rml::ElementUtilities::GetClippingRegion(e, r)) clip = clip.IntersectIfValid(r);
+        const int focus = ctx[i]->GetFocusElement() != e ? 0 : e->IsPseudoClassSet("focus-visible") ? 2 : 1;
+        out += Rml::CreateString("%d\t%s\t%s\t%s\t%d %d %d %d\t%d %d %d %d\t%d\t%d\t%d\t%s\n", i, e->GetId().c_str(), e->GetTagName().c_str(),
+            e->GetClassNames().c_str(), int(p.x), int(p.y), int(s.x), int(s.y), clip.Left(), clip.Top(), clip.Width(), clip.Height(),
+            int(e->GetScrollWidth() - e->GetClientWidth()), stop, focus, text.c_str());
+    }
+    for (int k = 0; k < e->GetNumChildren(); k++) dump(i, e->GetChild(k), out);
+}
+
+extern "C" const char* ui_dump() {
+    static Rml::String out;
+    out.clear();
+    for (int i = 0; i < 2; i++)
+        if (doc[i] && doc[i]->IsVisible()) dump(i, doc[i], out);
+    return out.c_str();
 }
 
 // One frame of the contexts whose document is shown, over the window (w x h
@@ -171,6 +280,7 @@ extern "C" void ui_frame(int w, int h, float ratio0, float ratio1, int corner, f
         if (!doc[i] || !doc[i]->IsVisible()) continue;
         if (ctx[i]->GetDimensions() != Rml::Vector2i(vw, vh)) ctx[i]->SetDimensions({vw, vh});
         if (ctx[i]->GetDensityIndependentPixelRatio() != ratio[i]) ctx[i]->SetDensityIndependentPixelRatio(ratio[i]);
+        fitPictures(ctx[i]);
         ctx[i]->Update();
         any = true;
     }
@@ -188,6 +298,12 @@ extern "C" void ui_frame(int w, int h, float ratio0, float ratio1, int corner, f
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);
     glBindSampler(0, 0); // the game's would override the UI's filtering
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    for (Graph& g : graphs)
+        if (g.tex && g.dirty) {
+            glBindTexture(GL_TEXTURE_2D, g.tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g.w, graph_h, GL_RGBA, GL_UNSIGNED_BYTE, g.px);
+            g.dirty = false;
+        }
     renderer->SetViewport(vw, vh, x, y);
     renderer->BeginFrame();
     for (int i = 1; i >= 0; i--) // the settings page over the debug menu

@@ -1,48 +1,85 @@
 <rml>
 <head>
-	<title>Settings</title>
+	<title>Pause</title>
 	<link type="text/rcss" href="theme.rcss"/>
 	<style>
-		/* The launcher's look over the game: the held frame dimmed behind a
-		   panel. The rows are the launcher's (logic.formRml). src/settings_menu.zig fills it. */
+		/* The pause menu (F10, Back+Start): a panel down the left over the held,
+		   dimmed game frame. Its main list is four big rows; Settings widens it to
+		   one tab of rows (logic.formRml's, the launcher's) at a time. Sized for a
+		   pad and a 1280x800 handheld (dp = window height / 600, 1.33 px there).
+		   src/settings_menu.zig drives it. */
 		body { display: block; background-color: transparent; }
 		/* The metrics overlay: see-through text in a corner, outlined so it reads over
 		   bright and dark scenes. ui.zig's corner box must hold it (130 x 40 dp, 380 x 80). */
-		#metrics { position: absolute; font-size: 13dp; line-height: 17dp; color: #f2f6ee; font-effect: outline(1.5dp #000000cc); white-space: nowrap; }
-		#metrics .more { font-size: 11dp; color: #d6e2cf; }
+		#metrics { position: absolute; font-size: 13dp; line-height: 17dp; color: #f5efe2; font-effect: outline(1.5dp #000000cc); white-space: nowrap; }
+		#metrics .more { font-size: 11dp; color: #e6dcc6; }
 		#metrics.c0 { right: 10dp; top: 6dp; text-align: right; }
 		#metrics.c1 { left: 10dp; top: 6dp; }
 		#metrics.c2 { right: 10dp; bottom: 6dp; text-align: right; }
 		#metrics.c3 { left: 10dp; bottom: 6dp; }
-		#page { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: flex; justify-content: center; align-items: center; background-color: #000000a6; }
+		#page { position: absolute; left: 0; top: 0; right: 0; bottom: 0; decorator: linear-gradient(90deg, #000000d9, #00000059); }
 		#page.hidden { display: none; }
-		#panel { box-sizing: border-box; width: 780dp; max-width: 94%; height: 90%; display: flex; flex-direction: column; background-color: #0a1108f2; border: 1dp #1d3215; border-top: 3dp #107c10; border-radius: 6dp; }
-		#head { flex: 0 0 auto; display: flex; flex-direction: row; align-items: baseline; padding: 16dp 26dp 0; }
-		#head .mark { font-family: "Shippori Mincho B1"; font-size: 22dp; color: #9bf00b; margin-right: 12dp; }
+		#panel { position: absolute; left: 0; top: 0; bottom: 0; box-sizing: border-box; width: 400dp; max-width: 100%; display: flex; flex-direction: column; padding: 34dp 0 18dp; background-color: #0d0a07eb; border-right: 1dp #2b2116; }
+		#panel.wide { width: 860dp; }
+		#head { flex: 0 0 auto; display: flex; flex-direction: row; align-items: baseline; padding: 0 36dp 18dp; }
+		#head .mark { font-family: "Shippori Mincho B1"; font-size: 24dp; color: #d4a84b; margin-right: 12dp; }
 		#head h1 { margin: 0; }
-		#panel .lede { flex: 0 0 auto; padding: 0 26dp; margin-bottom: 6dp; }
-		#status { flex: 0 0 auto; padding: 0 26dp; }
-		#list { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 0 26dp; }
-		#foot { flex: 0 0 auto; padding: 10dp 26dp 14dp; border-top: 1dp #182813; }
-		#foot .hint { font-size: 12dp; color: #7f9076; }
+		#status { flex: 0 0 auto; padding: 0 36dp; }
+		.view { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+		.view.hidden { display: none; }
+
+		/* Big rows (.item), the tabs and the hints are the theme's: the launcher has them too. */
+		#v-main .gap { flex: 1; }
+		#ask { padding: 0 36dp 16dp; font-size: 16dp; color: #ece3cf; }
+		#ask .small { display: block; margin-top: 6dp; color: #a3967f; }
+
+		/* Settings: tabs, one tab's rows, the focused row's help. */
+		#list { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 0 36dp; }
 		/* Every control under its label, at the left: up and down on a pad go row by row. */
-		#list .setting { display: block; }
-		#list .setting .what { margin: 0 0 10dp; }
-		.restart { margin-left: 10dp; font-size: 11dp; color: #d4a84b; }
+		#list .setting { display: block; padding: 12dp 0; }
+		#list .setting .what { margin: 0 0 8dp; }
+		#list .setting .help { display: none; }
+		#list .chip { height: 34dp; line-height: 32dp; font-size: 14dp; }
+		#desc { flex: 0 0 auto; min-height: 36dp; padding: 10dp 36dp 0; font-size: 13dp; color: #a3967f; border-top: 1dp #241b10; }
+
+		#hints { flex: 0 0 auto; padding: 14dp 36dp 0; font-size: 13dp; color: #a3967f; }
 	</style>
 </head>
 <body>
 	<div id="metrics" class="hidden c0"></div>
 	<div id="page" class="hidden">
 		<div id="panel">
-			<div id="head"><span class="mark">御伽</span><h1>Settings</h1></div>
-			<div class="lede">Saved to settings.ini as you change them; the game waits meanwhile.</div>
+			<div id="head"><span class="mark">御伽</span><h1 id="title">Paused</h1></div>
 			<div class="bad small" id="status"></div>
-			<div id="list"></div>
-			<div id="foot" class="row">
-				<div class="hint grow">D-pad or arrows move &#x00B7; A, Enter or Space picks &#x00B7; B, Esc, Back+Start or F10 closes</div>
-				<div class="btn" onclick="close">Close</div>
+
+			<div class="view" id="v-main">
+				<div class="item" id="b-resume" onclick="resume">Resume</div>
+				<div class="item" id="b-settings" onclick="settings">Settings</div>
+				<div class="gap"/>
+				<div class="item quit" id="b-launcher" onclick="quit-ask" value="launcher">Quit to launcher</div>
+				<div class="item quit" id="b-desktop" onclick="quit-ask" value="desktop">Quit to desktop</div>
 			</div>
+
+			<div class="view hidden" id="v-settings">
+				<div id="tabs">
+					<div class="tab" id="tab-display" onclick="tab" value="display">Display</div>
+					<div class="tab" id="tab-graphics" onclick="tab" value="graphics">Graphics</div>
+					<div class="tab" id="tab-camera" onclick="tab" value="camera">Camera</div>
+					<div class="tab" id="tab-keyboard" onclick="tab" value="keyboard">Keyboard</div>
+					<div class="tab" id="tab-controller" onclick="tab" value="controller">Controller</div>
+					<div class="tab" id="tab-other" onclick="tab" value="other">Other</div>
+				</div>
+				<div id="list"></div>
+				<div id="desc"></div>
+			</div>
+
+			<div class="view hidden" id="v-confirm">
+				<div id="ask"></div>
+				<div class="item" id="b-no" onclick="back">No, keep playing</div>
+				<div class="item quit" id="b-yes" onclick="quit"></div>
+			</div>
+
+			<div id="hints"></div>
 		</div>
 	</div>
 </body>

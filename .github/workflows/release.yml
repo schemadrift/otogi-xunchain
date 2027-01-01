@@ -1,5 +1,5 @@
-# Releases the launcher on GitHub, for Windows (otogi-xunchain.exe) and Linux
-# (otogi-xunchain-linux-x86_64), with the changelog section as notes.
+# Releases the launcher on GitHub, for Windows (.exe, .zip) and Linux
+# (.tar.gz, AppImage; .github/pack.sh), named with the version, plus the bare names for self-update, with the changelog section as notes.
 # By hand only: Actions > Release > Run workflow. Merging a PR releases nothing; its changes
 # wait under "Unreleased" in the changelog until the next run, which turns that section into
 # the new version, commits and tags it, then releases.
@@ -185,6 +185,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: ../out
+      # Built for the baseline x86-64 CPU (build.zig), not the runner's: AVX-512 from a runner killed 0.13.0 on
+      # the Steam Deck. Every instruction of both launchers is checked before anything is pushed.
+      - name: Both launchers run on any x86-64 CPU
+        run: bash .github/check-baseline.sh ../out/otogi-xunchain-windows/otogi-xunchain.exe ../out/otogi-xunchain-linux-x86_64/otogi-xunchain-linux-x86_64
+      # Before anything is pushed: a package that does not come out right stops the release.
+      - name: Pack the .zip, .tar.gz and AppImage
+        run: |
+          sudo apt-get install -y --no-install-recommends squashfs-tools
+          bash .github/pack.sh ../out/otogi-xunchain-windows/otogi-xunchain.exe ../out/otogi-xunchain-linux-x86_64/otogi-xunchain-linux-x86_64 "otogi-xunchain-v${{ needs.version.outputs.version }}" ../out/packages
       - name: Push and publish
         shell: bash
         env:
@@ -194,7 +203,13 @@ jobs:
           out=../out
           git fetch "$out/release/release.bundle" "refs/tags/$v:refs/tags/$v"
           git push origin "$v^{commit}:refs/heads/main" "$v"
-          # The launcher updates itself from the asset named for its OS (asset_name in setup/main.zig).
-          gh release create "$v" "$out/otogi-xunchain-windows/otogi-xunchain.exe" "$out/otogi-xunchain-linux-x86_64/otogi-xunchain-linux-x86_64" \
+          # People download the files with the version in the name. The bare names stay too: launchers already out
+          # there update themselves from exactly those (asset_name in setup/main.zig).
+          name="otogi-xunchain-$v"
+          win=$out/otogi-xunchain-windows/otogi-xunchain.exe
+          linux=$out/otogi-xunchain-linux-x86_64/otogi-xunchain-linux-x86_64
+          cp "$win" "$out/$name.exe"
+          gh release create "$v" "$out/$name.exe" "$out/packages/$name"-* \
+            "$win#Self-update file (Windows): otogi-xunchain.exe" "$linux#Self-update file (Linux): otogi-xunchain-linux-x86_64" \
             setup/assets/OFL-ShipporiMinchoB1.txt setup/assets/THIRD-PARTY-NOTICES.txt \
             --title "Otogi XUnchain $v" --notes-file "$out/release/notes.md"

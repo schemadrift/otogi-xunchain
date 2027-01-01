@@ -14,8 +14,11 @@ pub fn build(b: *std.Build) void {
     };
 
     // Windows: x86_64-windows-gnu. Linux: the host, so the system's SDL3, EGL
-    // and GL ES headers and libraries are found.
-    const target = b.standardTargetOptions(.{ .default_target = if (b.graph.host.result.os.tag == .windows) .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu } else .{} });
+    // and GL ES libraries are found. The CPU is the baseline on both
+    // (Windows: implied by naming the arch), never the building machine's: a
+    // launcher built on an AVX-512 CI runner died of SIGILL on the Steam Deck.
+    // -Dcpu=native tunes a build for the machine it is made on.
+    const target = b.standardTargetOptions(.{ .default_target = if (b.graph.host.result.os.tag == .windows) .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu } else .{ .cpu_model = .baseline } });
     const windows = target.result.os.tag == .windows;
     // ReleaseFast by default: the Debug renderer cannot hold the game's frame rate.
     const optimize = b.option(std.builtin.Optimize, "optimize", "Optimization mode (default fast)") orelse .fast;
@@ -41,6 +44,7 @@ pub fn build(b: *std.Build) void {
     addGenerated(b, mod);
     // settings.ini as a form, shared with the launcher (the F10 settings page).
     mod.addImport("logic", b.createModule(.{ .root_source_file = b.path("setup/logic.zig"), .target = target, .optimize = optimize }));
+    mod.addImport("png", b.createModule(.{ .root_source_file = b.path("setup/png.zig"), .target = target, .optimize = optimize }));
 
     const gl = b.addTranslateC(.{ .root_source_file = b.path("src/gl.h"), .target = target, .optimize = optimize });
     const sdl = b.addTranslateC(.{ .root_source_file = b.path("src/sdl.h"), .target = target, .optimize = optimize });
@@ -49,19 +53,21 @@ pub fn build(b: *std.Build) void {
     // events (src/ui.cpp), in the launcher's theme and font. A library of its
     // own, so its flags stay off the lifted C.
     const ui = b.addLibrary(.{ .name = "ui", .root_module = b.createModule(.{ .target = target, .optimize = .ReleaseSmall, .link_libc = true }) });
+    // Headers, on Linux too: SDL3's from its official package, EGL and GL ES
+    // (Khronos's) from ANGLE's. SteamOS ships the libraries but strips every
+    // header (issue #49), so the system's are never needed.
+    const angle = b.lazyDependency("angle", .{}) orelse return;
+    const sdl_dir = (b.lazyDependency("sdl", .{}) orelse return).path("x86_64-w64-mingw32");
+    gl.addIncludePath(angle.path("include"));
+    sdl.addIncludePath(sdl_dir.path(b, "include"));
+    for ([_]std.Build.LazyPath{ angle.path("include"), sdl_dir.path(b, "include") }) |p| ui.root_module.addIncludePath(p);
     if (windows) {
-        // ANGLE (GL ES 3 on D3D11/Vulkan/GL): headers, import libs, and the 4 DLLs beside the exe.
-        const angle = b.lazyDependency("angle", .{}) orelse return;
-        gl.addIncludePath(angle.path("include"));
-        ui.root_module.addIncludePath(angle.path("include"));
+        // ANGLE (GL ES 3 on D3D11/Vulkan/GL): import libs, and the 4 DLLs beside the exe.
         mod.addObjectFile(angle.path("lib/libEGL.dll.lib"));
         mod.addObjectFile(angle.path("lib/libGLESv2.dll.lib"));
         inline for (.{ "libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll", "vulkan-1.dll" }) |dll|
             b.getInstallStep().dependOn(&b.addInstallBinFile(angle.path("bin/" ++ dll), dll).step);
         // SDL3 (window, events, gamepads): the official prebuilt DLL beside the exe.
-        const sdl_dir = (b.lazyDependency("sdl", .{}) orelse return).path("x86_64-w64-mingw32");
-        sdl.addIncludePath(sdl_dir.path(b, "include"));
-        ui.root_module.addIncludePath(sdl_dir.path(b, "include"));
         mod.addObjectFile(sdl_dir.path(b, "lib/libSDL3.dll.a"));
         b.getInstallStep().dependOn(&b.addInstallBinFile(sdl_dir.path(b, "bin/SDL3.dll"), "SDL3.dll").step);
         for ([_][]const u8{ "kernel32", "bcrypt", "d3d11", "dxgi", "dxguid", "d3dcompiler_47", "mfplat", "mfreadwrite", "mfuuid", "mf", "ole32", "winmm", "xaudio2_8", "dbghelp", "gdi32", "user32" }) |l|
@@ -69,9 +75,9 @@ pub fn build(b: *std.Build) void {
         mod.addWin32ResourceFile(.{ .file = b.path("src/otogi.rc") }); // the icon
     } else {
         // Linux: the system's SDL3, EGL and GL ES (Mesa); audio on SDL3 too.
+        mod.addIncludePath(sdl_dir.path(b, "include")); // apu_sdl3.c
         mod.addCSourceFiles(.{ .files = &.{ "src/apu_sdl3.c", "src/linux_stubs.c" }, .flags = c_flags });
         for ([_][]const u8{ "SDL3", "EGL", "GLESv2", "m" }) |l| mod.linkSystemLibrary(l, .{});
-        for ([_][]const u8{ "SDL3", "GLESv2" }) |l| ui.root_module.linkSystemLibrary(l, .{}); // their headers
     }
     mod.addImport("gl", gl.createModule());
     mod.addImport("sdl", sdl.createModule());
@@ -81,6 +87,7 @@ pub fn build(b: *std.Build) void {
     mod.link_libcpp = true;
     mod.addAnonymousImport("theme.rcss", .{ .root_source_file = b.path("setup/ui/theme.rcss") });
     mod.addAnonymousImport("ShipporiMinchoB1-Bold.ttf", .{ .root_source_file = b.path("setup/assets/ShipporiMinchoB1-Bold.ttf") });
+    mod.addAnonymousImport("pad.png", .{ .root_source_file = b.path("setup/assets/art/pad.png") });
 
     const exe = b.addExecutable(.{ .name = "otogi", .root_module = mod });
     b.installArtifact(exe);
@@ -130,14 +137,22 @@ pub fn build(b: *std.Build) void {
 /// GL ES 3 (setup/window_sdl.cpp), its SDL platform and GL3 renderer, as the game's menus.
 fn launcherModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
     const mod = b.createModule(.{ .root_source_file = b.path("setup/main.zig"), .target = target, .optimize = .ReleaseSmall, .link_libc = true });
+    // The C++ in a library of its own, which CI keeps between runs (zig build setup-ui, then -Dui-lib):
+    // Zig's cache knows a C++ file by its timestamp and inode, so a fresh checkout recompiles all 235.
+    const ui = b.addLibrary(.{ .name = "launcher_ui", .root_module = b.createModule(.{ .target = target, .optimize = .ReleaseSmall, .link_libc = true }) });
+    b.step("setup-ui", "Build only the launcher's C++ library").dependOn(&b.addInstallArtifact(ui, .{}).step);
+    if (b.option([]const u8, "ui-lib", "The launcher's C++ library, already built by setup-ui")) |p| {
+        mod.addObjectFile(b.path(p));
+        mod.link_libcpp = true;
+    } else mod.linkLibrary(ui);
     mod.addImport("host", b.createModule(.{ .root_source_file = b.path("src/host.zig"), .target = target }));
     if (target.result.os.tag == .windows) {
-        addRmlUi(b, mod, &.{ "RmlUi_Platform_Win32.cpp", "RmlUi_Renderer_DX11.cpp" }, "setup/window.cpp", &.{});
+        addRmlUi(b, ui.root_module, &.{ "RmlUi_Platform_Win32.cpp", "RmlUi_Renderer_DX11.cpp" }, "setup/window.cpp", &.{});
         mod.addWin32ResourceFile(.{ .file = b.path("setup/launcher.rc") }); // the icon
         for ([_][]const u8{ "d3d11", "dxgi", "d3dcompiler_47", "dwmapi", "imm32", "xinput1_4", "comdlg32", "user32", "gdi32", "ole32", "shell32", "advapi32", "windowscodecs" }) |l| mod.linkSystemLibrary(l, .{});
     } else {
-        addRmlUi(b, mod, &.{ "RmlUi_Platform_SDL.cpp", "RmlUi_Renderer_GL3.cpp" }, "setup/window_sdl.cpp", &.{ "-DRMLUI_SDL_VERSION_MAJOR=3", "-DRMLUI_PLATFORM_EMSCRIPTEN" });
-        for ([_][]const u8{ "SDL3", "GLESv2" }) |l| mod.linkSystemLibrary(l, .{});
+        addRmlUi(b, ui.root_module, &.{ "RmlUi_Platform_SDL.cpp", "RmlUi_Renderer_GL3.cpp" }, "setup/window_sdl.cpp", &.{ "-DRMLUI_SDL_VERSION_MAJOR=3", "-DRMLUI_PLATFORM_EMSCRIPTEN" });
+        for ([_][]const u8{ "SDL3", "GLESv2" }) |l| for ([_]*std.Build.Module{ mod, ui.root_module }) |m| m.linkSystemLibrary(l, .{});
     }
     return mod;
 }

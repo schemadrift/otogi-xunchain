@@ -224,6 +224,9 @@ extern void xbox_IrqlLeaveInterrupt(int saved);
 extern int  xbox_DispatchGateOn(void);
 extern int  xbox_DispatchGateTryEnter(void);
 extern void xbox_DispatchGateLeave(void);
+extern int  xbox_DpcDrainHere(void);
+extern volatile uint64_t g_xbox_virtual_ns;   /* a test harness's clock (kernel_hal.c) */
+static volatile int g_apu_follow;
 /* kernel/kernel.h's xbox_Irq* (the device-interrupt post), declared here as
  * the rest are: the APU does not include the kernel header. */
 enum { XBOX_IRQ_APU = 1 };
@@ -357,6 +360,8 @@ static void apu_deliver_irq(MCPXAPUState *d)
         g_esp = XBOX_WORKER_STACK_TOP(slot);
         g_eax = g_ecx = g_edx = g_ebx = g_esi = g_edi = 0;
         apu_call_isr();
+        if (g_apu_follow)
+            xbox_DpcDrainHere();    /* now, not when the timer thread gets to it */
         xbox_worker_stack_free(slot);
     }
     if (how == XBOX_IRQ_GATED)
@@ -518,6 +523,13 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
         const char *secs = getenv("RECOMP_AUDIO_WAV_SECS");
         if (wav && *wav)
             apu_wav_open(wav, secs ? atof(secs) : 0.0);
+    }
+
+    /* A test harness's runs are silent, and need no sound card: no device, so
+     * nothing plays, while the WAV above still gets every sample. */
+    if (g_xbox_virtual_ns) {
+        fprintf(stderr, "[APU] test harness: no audio device\n");
+        return;
     }
 
     /* Try XAudio2 first (lower latency) */
@@ -911,7 +923,8 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
 
     /* A period dropped while pacing is stalled never reaches the device,
      * so it stays out of the dump too. */
-    if (!(xa2_is_active() && d->pace_stalled))
+    if (!(xa2_is_active() && d->pace_stalled)
+        && (!g_xbox_virtual_ns || g_apu_follow))    /* a harness's file starts at its first tick */
         apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
 
     if (xa2_is_active()) {
@@ -972,6 +985,9 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
  *
  * A clock that has fallen more than a period behind (after a stall, or the
  * first call) restarts from now instead of rendering the backlog in a burst. */
+static volatile int g_apu_follow;             /* from the harness's first tick; boot waits on frames before it */
+static volatile int64_t g_apu_idle_us;        /* everything due by then is done, interrupts included */
+
 int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
 {
     int64_t ahead_us = 0;
@@ -979,6 +995,16 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
 
     if (d->ep_frame_div % 8)
         return 0;
+
+    /* On a harness's clock: every period that is due, however many, and none
+     * for the device, which drops what it cannot queue. */
+    if (g_apu_follow) {
+        now_us = (int64_t)(g_xbox_virtual_ns / 1000);
+        if (d->next_frame_time_us <= now_us)
+            return 0;
+        g_apu_idle_us = now_us;
+        return 1000;
+    }
 
     if (xa2_is_active()) {
         int q    = xa2_queued_samples();
@@ -1030,6 +1056,30 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
     if (d->next_frame_time_us - now_us > ahead_us)
         return d->next_frame_time_us - now_us - ahead_us;
     return 0;
+}
+
+/* A harness moved its clock: wait until every period due by it is rendered.
+ * Gives up after 100 ms, for a front end that stays trapped until the title,
+ * which is waiting here, clears it. Returns 0 then. */
+int mcpx_apu_catch_up(MCPXAPUState *d)
+{
+    int64_t now_us = (int64_t)(g_xbox_virtual_ns / 1000);
+    int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+
+    if (!g_apu_follow) {
+        qemu_mutex_lock(&d->lock);
+        d->next_frame_time_us = now_us;
+        d->sample_count = 0;
+        g_apu_follow = 1;
+        qemu_mutex_unlock(&d->lock);
+    }
+    while (g_apu_idle_us < now_us) {
+        if (qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0 > 100000)
+            return 0;
+        qemu_cond_signal(&d->cond);
+        SwitchToThread();
+    }
+    return 1;
 }
 
 /* A period that pace_step admitted has been rendered: advance the clock. */
@@ -1128,7 +1178,11 @@ static void *mcpx_apu_frame_thread(void *arg)
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
-        if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {
+        /* host_paused (mcpx_apu_host_pause) idles the thread whatever the
+         * title, the tone and the mixer are doing. A register write from the
+         * title wakes it only to idle again. */
+        if (d->host_paused ||
+            (d->pause_requested && !g_test_tone.active && !g_mixer_active_count)) {
             d->is_idle = true;
             if (xa2_is_active())
                 xa2_expect_drain();     /* a pause, not an underrun */
@@ -1271,6 +1325,30 @@ static void mcpx_apu_resume(MCPXAPUState *d)
 {
     d->pause_requested = false;
     qemu_cond_signal(&d->cond);
+}
+
+/* The host is holding the game (a pause menu): stop the chip with it, or let
+ * it go on. Paused, the frame thread idles between two 32-sample frames:
+ * nothing is mixed, no voice or stream position moves and no interrupt is
+ * raised. The device plays out what it has queued (about 40 ms) and falls
+ * silent; on resume the thread goes on with the very next frame. Without
+ * this the chip played on while the game stood still: streamed music until
+ * its queued packets ran out, looping voices for good.
+ *
+ * A flag of its own rather than pause_requested: the title's other threads
+ * keep running while one is held, and an FECTL/SECTL write from them clears
+ * pause_requested; and letting go must not start a chip the title has off.
+ * Does not wait for the frame thread, so a render thread may call it. */
+void mcpx_apu_host_pause(int paused)
+{
+    MCPXAPUState *d = g_state;
+
+    if (!d)
+        return;
+    qemu_mutex_lock(&d->lock);
+    d->host_paused = paused != 0;
+    qemu_cond_signal(&d->cond);
+    qemu_mutex_unlock(&d->lock);
 }
 
 /* ============================================================

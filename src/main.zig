@@ -191,6 +191,7 @@ fn loadSettings(init: std.process.Init) []const u8 {
 }
 
 pub fn main(init: std.process.Init) !void {
+    host.ownEnviron(init.gpa);
     // Real pixels: otherwise Windows' display scaling renders small and
     // stretches it. Before any window, which audio and input open too.
     const dpi = if (host.windows) SetProcessDpiAwarenessContext(-4) else 1; // PER_MONITOR_AWARE_V2
@@ -216,13 +217,22 @@ pub fn main(init: std.process.Init) !void {
     //  RECOMP_HEAP_RECLAIM: freed memory is reused. Off, each stage load leaks
     //    its textures and the second one runs the 64 MB contiguous arena dry
     //    (menus then draw white: their textures fail to load).
-    inline for (.{ "RECOMP_KEYBOARD", "RECOMP_ASYNC_IO", "RECOMP_VBLANK", "RECOMP_AC97_READY", "RECOMP_HEAP_RECLAIM" }) |v| {
+    //  RECOMP_DISPATCH_GATE: a raise to DISPATCH_LEVEL is a real lock, as on the
+    //    console's one CPU. DirectSound's only lock against its own DPC is that
+    //    raise; without it the DPC's voice-register writes mix with the game
+    //    thread's and land on the wrong voice (music muted or noise, issue #59).
+    //    It also moves vblanks to the toolkit's 60 Hz schedule.
+    inline for (.{ "RECOMP_KEYBOARD", "RECOMP_ASYNC_IO", "RECOMP_VBLANK", "RECOMP_AC97_READY", "RECOMP_HEAP_RECLAIM", "RECOMP_DISPATCH_GATE" }) |v| {
         if (std.c.getenv(v) == null) host.setEnv(v, "1");
     }
     // Linux: hold the whole 4 GB guest window, so nothing the OS maps lands
     // where the device windows above guest RAM must go.
     if (!host.windows and std.c.getenv("RECOMP_EXT_VMA") == null) host.setEnv("RECOMP_EXT_VMA", "1");
     print("=== Otogi XUnchain v{s} ({s}): Otogi: Myth of Demons static recompilation ===\n", .{ build_info.version, commit });
+
+    @import("logic_rate.zig").init();
+    // Before the kernel, whose clocks it replaces.
+    try @import("harness.zig").start(init.io);
 
     // Symbols up front: SymInitialize allocates, which is unsafe inside the handler.
     if (host.windows) {
@@ -247,9 +257,11 @@ pub fn main(init: std.process.Init) !void {
 
     xbox_kernel_init();
     // D:\ -> game\; saves (U:, T:, Z:) under %LOCALAPPDATA%\Otogi, on Linux
-    // $XDG_DATA_HOME/Otogi (~/.local/share/Otogi).
+    // $XDG_DATA_HOME/Otogi (~/.local/share/Otogi). A recomp launcher gives its own folder.
     var save_buf: [512]u8 = undefined;
-    const save_dir = (if (host.windows)
+    const save_dir = (if (std.c.getenv("RECOMPLAUNCHER_DATA")) |d|
+        std.fmt.bufPrintSentinel(&save_buf, if (host.windows) "{s}\\saves" else "{s}/saves", .{std.mem.span(d)}, 0)
+    else if (host.windows)
         std.fmt.bufPrintSentinel(&save_buf, "{s}\\Otogi", .{std.mem.span(std.c.getenv("LOCALAPPDATA") orelse ".")}, 0)
     else if (std.c.getenv("XDG_DATA_HOME")) |x|
         std.fmt.bufPrintSentinel(&save_buf, "{s}/Otogi", .{std.mem.span(x)}, 0)
@@ -263,6 +275,7 @@ pub fn main(init: std.process.Init) !void {
     xbox_WatchdogStart(); // inert unless RECOMP_WATCHDOG_SECS is set
     if (host.windows) _ = CreateThread(null, 0, samplerThread, null, 0, null);
 
+    if (@import("harness.zig").on) xbox_ReserveThreadTibs();
     print("Starting game at 0x{X:0>8}, esp 0x{X:0>8}\n", .{ XBE_ENTRY, g_esp });
     xbe_entry_point();
 
@@ -277,6 +290,7 @@ pub fn main(init: std.process.Init) !void {
 // thread is stuck; this says where a thread that is busy goes.
 
 const ThreadEntry = extern struct { dwSize: u32 = @sizeOf(ThreadEntry), cntUsage: u32 = 0, th32ThreadID: u32 = 0, th32OwnerProcessID: u32 = 0, tpBasePri: i32 = 0, tpDeltaPri: i32 = 0, dwFlags: u32 = 0 };
+extern fn xbox_ReserveThreadTibs() void;
 extern "kernel32" fn CreateThread(sa: ?*anyopaque, stack: usize, start: *const fn (?*anyopaque) callconv(.winapi) u32, param: ?*anyopaque, flags: u32, tid: ?*u32) callconv(.winapi) ?w.HANDLE;
 extern "kernel32" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) callconv(.winapi) w.HANDLE;
 extern "kernel32" fn Thread32First(snap: w.HANDLE, te: *ThreadEntry) callconv(.winapi) c_int;

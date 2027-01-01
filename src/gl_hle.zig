@@ -30,6 +30,9 @@ const pacer = @import("pacer.zig");
 const sdl = @import("sdl");
 const input = @import("input.zig");
 const host = @import("host.zig");
+const harness = @import("harness.zig");
+const logic_rate = @import("logic_rate.zig");
+const cheats = @import("cheats.zig");
 
 const arg = d3d.arg;
 const mem32 = d3d.mem32;
@@ -54,6 +57,7 @@ var full = false;
 var window: ?*sdl.SDL_Window = null;
 
 fn setFull(on: bool) void {
+    if (harness.on) return; // a test never covers the user's screen
     full = on;
     var mode: sdl.SDL_DisplayMode = undefined;
     // No mode is borderless.
@@ -98,7 +102,7 @@ fn pumpEvents() void {
         }
         if (!debug_menu.event(&e)) input.event(&e);
     }
-    input.poll(debug_menu.open);
+    input.poll(window, debug_menu.open);
 }
 
 fn clientSize() [2]i32 {
@@ -326,9 +330,14 @@ pub fn applyWindow() void {
     setFull(window_mode != 0);
 }
 
-/// Window, context and back buffer. RECOMP_GFX=d3d11 (default), vulkan or gl.
+/// Window, context and back buffer. RECOMP_GFX on Windows: d3d11 (default),
+/// vulkan or gl, ANGLE's backends. On Linux: vulkan asks Mesa for Zink, its GL
+/// on Vulkan, in place of the GPU's own GL driver; anything else is that driver.
 fn glInit() bool {
     if (std.c.getenv("RECOMP_SCALE")) |s| scale = std.math.clamp(std.fmt.parseInt(u32, std.mem.span(s), 10) catch 2, 1, 4);
+    // Mesa reads this when SDL opens the display, so before SDL_Init.
+    const zink = !host.windows and if (std.c.getenv("RECOMP_GFX")) |g| std.ascii.eqlIgnoreCase(std.mem.span(g), "vulkan") else false;
+    if (zink) host.setEnv("MESA_LOADER_DRIVER_OVERRIDE", "zink");
     // ponytail: SDL lives on this thread, not the process's first. Fine on
     // Windows; macOS wants its windows on the main thread, so a port moves
     // the game to a thread of its own instead.
@@ -337,22 +346,66 @@ fn glInit() bool {
         std.debug.print("[GL] SDL_Init failed: {s}\n", .{sdl.SDL_GetError()});
         return false;
     }
-    if (!host.windows) {
-        // Linux: SDL makes the GL ES 3 context (X11 or Wayland), through EGL
-        // so the shader cache can hook into the display.
-        _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_FORCE_EGL, "1");
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_ES);
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    if (host.windows) {
+        window = sdl.SDL_CreateWindow(title, @intCast(bbw() * scale), @intCast(480 * scale), windowFlags()) orelse return false;
+    } else {
+        window = sdlWindow();
+        // Zink needs a Vulkan driver. Without one Mesa fails, or draws on the
+        // CPU without a word: either way, start again on the GPU's GL driver.
+        if (zink and (window == null or !onZink())) {
+            std.debug.print("[GL] gfx = vulkan: no Vulkan through Mesa's Zink here ({s}); using OpenGL ES\n", .{if (window == null) sdl.SDL_GetError() else gl.glGetString(gl.GL_RENDERER)});
+            if (window) |w| {
+                _ = sdl.SDL_GL_DestroyContext(sdl.SDL_GL_GetCurrentContext());
+                sdl.SDL_DestroyWindow(w);
+            }
+            sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO); // Mesa picks its driver again with the next display
+            host.setEnv("MESA_LOADER_DRIVER_OVERRIDE", "");
+            window = if (sdl.SDL_InitSubSystem(sdl.SDL_INIT_VIDEO)) sdlWindow() else null;
+        }
+        if (window == null) {
+            std.debug.print("[GL] GL ES 3 context failed: {s}\n", .{sdl.SDL_GetError()});
+            return false;
+        }
     }
-    const flags = sdl.SDL_WINDOW_RESIZABLE | if (host.windows) 0 else sdl.SDL_WINDOW_OPENGL;
-    window = sdl.SDL_CreateWindow("Otogi: Myth of Demons", @intCast(bbw() * scale), @intCast(480 * scale), flags) orelse return false;
     applyWindow();
+    if (harness.on) if (std.c.getenv("RECOMP_HARNESS_SIZE")) |s| { // WxH, to test a screen's shape
+        var it = std.mem.tokenizeScalar(u8, std.mem.span(s), 'x');
+        const w = std.fmt.parseInt(c_int, it.next() orelse "", 10) catch 0;
+        const h = std.fmt.parseInt(c_int, it.next() orelse "", 10) catch 0;
+        if (w > 0 and h > 0) _ = sdl.SDL_SetWindowSize(window, w, h);
+    };
     if (!(if (host.windows) angleContext() else sdlContext())) return false;
     // The NV2A does not clip on depth, it clamps (as xemu does): Otogi's sky
     // dome lies past the far plane.
     if (hasExt("GL_EXT_depth_clamp")) gl.glEnable(gl.GL_DEPTH_CLAMP_EXT) else std.debug.print("[GL] no GL_EXT_depth_clamp: geometry past the far plane is clipped\n", .{});
     return glInitRest();
+}
+
+const title = "Otogi: Myth of Demons";
+
+/// A test runs behind the user's work; RECOMP_HARNESS_SHOW=1 to watch it.
+fn windowFlags() sdl.SDL_WindowFlags {
+    const hidden = harness.on and std.c.getenv("RECOMP_HARNESS_SHOW") == null;
+    return sdl.SDL_WINDOW_RESIZABLE | if (hidden) sdl.SDL_WINDOW_HIDDEN else 0;
+}
+
+/// Linux: the window with a GL ES 3 context current on it, from SDL (X11 or
+/// Wayland), through EGL so the shader cache can hook into the display.
+fn sdlWindow() ?*sdl.SDL_Window {
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_FORCE_EGL, "1");
+    _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_ES);
+    _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    const w = sdl.SDL_CreateWindow(title, @intCast(bbw() * scale), @intCast(480 * scale), windowFlags() | sdl.SDL_WINDOW_OPENGL) orelse return null;
+    if (sdl.SDL_GL_CreateContext(w) != null) return w;
+    sdl.SDL_DestroyWindow(w);
+    return null;
+}
+
+/// Is the GL ES in use Mesa's Zink, which draws with Vulkan? Its renderer
+/// name starts "zink Vulkan 1.4(...". Render thread, with a context.
+pub fn onZink() bool {
+    return std.mem.indexOf(u8, std.mem.span(@as([*:0]const u8, gl.glGetString(gl.GL_RENDERER))), "zink") != null;
 }
 
 /// The game paces itself by its vblank; RECOMP_VSYNC (default on, 0 = off)
@@ -361,11 +414,8 @@ fn vsync() bool {
     return if (std.c.getenv("RECOMP_VSYNC")) |e| e[0] != '0' else true;
 }
 
+/// The rest of the Linux context sdlWindow made.
 fn sdlContext() bool {
-    if (sdl.SDL_GL_CreateContext(window) == null) {
-        std.debug.print("[GL] GL ES 3 context failed: {s}\n", .{sdl.SDL_GetError()});
-        return false;
-    }
     dpy = sdl.SDL_EGL_GetCurrentDisplay();
     if (dpy != null) blobInit();
     shader_record = std.c.getenv("RECOMP_SHADER_RECORD") != null;
@@ -419,6 +469,7 @@ fn glInitRest() bool {
     gl.glGenBuffers(1, &vbo);
     gl.glGenBuffers(1, &ibo);
     gl.glGenSamplers(4, &samplers);
+    if (hasExt("GL_EXT_texture_filter_anisotropic")) gl.glGetFloatv(0x84FF, &max_aniso); // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
     gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
     gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
     // ponytail: one back buffer for every render target; the title sets the
@@ -768,7 +819,6 @@ const Prog = struct {
     u_psc: gl.GLint = -1,
     u_psf: gl.GLint = -1,
     u_bump: gl.GLint = -1,
-    u_flow: gl.GLint = -1,
     // The uniform values last set, in uploadUniforms' order: ANGLE uploads a
     // program's whole constant buffer at the next draw after any glUniform call.
     shadow: ?*[1024]f32 = null,
@@ -891,11 +941,9 @@ fn genVs(k: *const Key, w: *std.Io.Writer) !void {
             \\  gl_Position = vec4(p.x, -p.y, 2.0 * p.z - p.w, p.w);
             \\  v_d0 = clamp(oD0, 0.0, 1.0); v_d1 = clamp(oD1, 0.0, 1.0); v_fog = nv_fog(oFog.x); v_fog = isnan(v_fog) ? 1.0 : clamp(v_fog, 0.0, 1.0); v_eyez = 0.0;
             \\  v_t0 = oT0; v_t1 = oT1; v_t2 = oT2; v_t3 = oT3;
+            \\}
             \\
         );
-        // The waterfall's layer mesh runs v 0 (top edge) down; genFs fades it in from there.
-        if (k.fog == 2) try w.writeAll(if (h.inputs & 8 != 0) "  v_eyez = v3.y;\n" else "  v_eyez = 1.0;\n");
-        try w.writeAll("}\n");
         return;
     }
     try w.writeAll("uniform mat4 u_wv, u_proj, u_texm[4];\nuniform vec4 u_rhw;\nin vec4 a_pos;\n");
@@ -951,7 +999,7 @@ fn genFs(k: *const Key, w: *std.Io.Writer) !void {
     const fl = if (k.flat != 0) "flat " else "";
     try w.writeAll(common);
     try w.print("{s}in vec4 v_d0;\n{s}in vec4 v_d1;\nin vec4 v_t0, v_t1, v_t2, v_t3;\nin float v_fog, v_eyez;\n", .{ fl, fl });
-    try w.writeAll("uniform vec4 u_tf, u_fog, u_fogcolor, u_tscale[4];\nuniform vec2 u_flow;\nuniform float u_aref;\n");
+    try w.writeAll("uniform vec4 u_tf, u_fog, u_fogcolor, u_tscale[4];\nuniform float u_aref;\n");
     for (0..4) |st| if (k.tex[st] != 0) try w.print("uniform {s} u_tex{d};\n", .{ if (k.tex[st] == 2) "samplerCube" else "sampler2D", st });
     if (k.ps != 0) {
         try w.writeAll("uniform vec4 u_psc[16], u_psf[2], u_bump[4];\nout vec4 o_color;\n" ++
@@ -1009,26 +1057,7 @@ fn genFs(k: *const Key, w: *std.Io.Writer) !void {
             \\
         else
             "  float f = v_fog;\n");
-        // ponytail: Tower of Water's waterfall (fog 2, see prepareDraw) is our own shader, tuned by
-        // eye against Xbox footage, not the game's maths (additive layers fogged to a light colour
-        // stack to flat white). v_eyez is the strip's v, 0 at its top edge, 1 at the bottom. Two
-        // layers of the ripple texture flow down (u_flow), stretched as falling water speeds up
-        // (a power of the drop); whole-number u scales keep the wrap round the tower seamless, and
-        // whole-number flow scales the wrap of u_flow. Pure white: solid at the top but for the
-        // texture's dark grain, thinning to fine soft streaks and mist lower down. The fade-in at
-        // the top edge is short, so a strip meets the solid white above it without a band.
-        try w.writeAll(if (k.fog == 2)
-            "  vec3 L = vec3(0.299, 0.587, 0.114);\n" ++
-            "  float fall = pow(max(v_eyez, 0.0), 0.7);\n" ++
-            "  vec2 uv1 = vec2(v_t0.x * 2.0, (fall - u_flow.x) * 3.0);\n" ++
-            "  vec2 uv2 = vec2(v_t0.x * 3.0 + 0.31, fall * 2.6 - u_flow.y * 3.0 + 0.47);\n" ++
-            "  float lum = 0.5 * (dot(texture(u_tex0, uv1).rgb, L) + dot(texture(u_tex0, uv2).rgb, L));\n" ++
-            "  float edge = smoothstep(0.0, 0.05, v_eyez) * (1.0 - smoothstep(0.5, 1.0, v_eyez));\n" ++
-            "  float st = smoothstep(0.05, 0.7, v_eyez);\n" ++
-            "  float a = smoothstep(mix(-0.3, 0.15, st), mix(0.45, 0.95, st), lum) * edge;\n" ++
-            "  cur = vec4(a);\n"
-        else
-            "  cur.rgb = mix(u_fogcolor.rgb, cur.rgb, clamp(f, 0.0, 1.0));\n");
+        try w.writeAll("  cur.rgb = mix(u_fogcolor.rgb, cur.rgb, clamp(f, 0.0, 1.0));\n");
     }
     return genAlphaTest(k, w);
 }
@@ -1293,7 +1322,7 @@ fn progBuild(p: *Prog, k: *const Key) !void {
         return error.Link;
     }
     p.prog = prog;
-    inline for (.{ "u_wv", "u_proj", "u_texm", "u_rhw", "u_fog", "u_fogcolor", "u_tf", "u_aref", "u_tscale", "u_c", "u_psc", "u_psf", "u_bump", "u_flow" }) |u|
+    inline for (.{ "u_wv", "u_proj", "u_texm", "u_rhw", "u_fog", "u_fogcolor", "u_tf", "u_aref", "u_tscale", "u_c", "u_psc", "u_psf", "u_bump" }) |u|
         @field(p, u) = gl.glGetUniformLocation(prog, u);
     gl.glUseProgram(prog);
     for (0..4) |i| gl.glUniform1i(gl.glGetUniformLocation(prog, (std.fmt.bufPrintSentinel(&name, "u_tex{d}", .{i}, 0) catch unreachable).ptr), @intCast(i));
@@ -1482,10 +1511,22 @@ fn glWrap(v: u32) gl.GLint {
     };
 }
 
+/// settings.ini texture_filter: 0 the game's filtering, 1 trilinear, 2 to 16
+/// also anisotropic (at most the GPU's). Only on samplers the game gives a mip
+/// filter, the world's textures: 2D drawn pixel for pixel stays as it was.
+/// Null: read RECOMP_TEXTURE_FILTER again (the settings page changed it).
+pub var tex_filter: ?u32 = null;
+var max_aniso: f32 = 1; // 1: no GL_EXT_texture_filter_anisotropic
+
+fn texFilter() u32 {
+    if (tex_filter == null) tex_filter = std.fmt.parseInt(u32, std.mem.span(std.c.getenv("RECOMP_TEXTURE_FILTER") orelse "0"), 10) catch 0;
+    return tex_filter.?;
+}
+
 fn applyStages(k: *Key) void {
     const tss = d3d.tss;
     const S = struct {
-        var set: [4][7]u32 = @splat(@splat(0xFFFFFFFF));
+        var set: [4][8]u32 = @splat(@splat(0xFFFFFFFF));
     };
     for (0..4) |st| {
         const s: u32 = @intCast(st);
@@ -1505,19 +1546,23 @@ fn applyStages(k: *Key) void {
             const mip = tss(s, .mipfilter);
             // Only this writes the samplers, so values equal to the last ones set are skipped:
             // most draws change none, and a changed sampler costs again at the draw.
-            const sv = [7]u32{ tss(s, .addressu), tss(s, .addressv), tss(s, .addressw), mag, min, mip, tss(s, .maxmiplevel) };
+            const filter = texFilter();
+            const sv = [8]u32{ tss(s, .addressu), tss(s, .addressv), tss(s, .addressw), mag, min, mip, tss(s, .maxmiplevel), filter };
             if (!std.mem.eql(u32, &sv, &S.set[st])) {
                 S.set[st] = sv;
+                const smooth = filter != 0 and mip != 0; // texture_filter on a mipmapped texture
                 gl.glSamplerParameteri(smp, gl.GL_TEXTURE_WRAP_S, glWrap(sv[0]));
                 gl.glSamplerParameteri(smp, gl.GL_TEXTURE_WRAP_T, glWrap(sv[1]));
                 gl.glSamplerParameteri(smp, gl.GL_TEXTURE_WRAP_R, glWrap(sv[2]));
-                gl.glSamplerParameteri(smp, gl.GL_TEXTURE_MAG_FILTER, if (mag == 1) gl.GL_NEAREST else gl.GL_LINEAR);
-                gl.glSamplerParameteri(smp, gl.GL_TEXTURE_MIN_FILTER, switch (mip) {
+                gl.glSamplerParameteri(smp, gl.GL_TEXTURE_MAG_FILTER, if (mag == 1 and !smooth) gl.GL_NEAREST else gl.GL_LINEAR);
+                gl.glSamplerParameteri(smp, gl.GL_TEXTURE_MIN_FILTER, if (smooth) gl.GL_LINEAR_MIPMAP_LINEAR else switch (mip) {
                     0 => if (min == 1) gl.GL_NEAREST else gl.GL_LINEAR,
                     1 => if (min == 1) gl.GL_NEAREST_MIPMAP_NEAREST else gl.GL_LINEAR_MIPMAP_NEAREST,
                     else => if (min == 1) gl.GL_NEAREST_MIPMAP_LINEAR else gl.GL_LINEAR_MIPMAP_LINEAR,
                 });
                 gl.glSamplerParameterf(smp, gl.GL_TEXTURE_MIN_LOD, @floatFromInt(sv[6]));
+                // GL_TEXTURE_MAX_ANISOTROPY_EXT
+                if (max_aniso > 1) gl.glSamplerParameterf(smp, 0x84FE, if (smooth and filter > 1) @min(@as(f32, @floatFromInt(filter)), max_aniso) else 1);
             }
         }
         k.colorop[st] = @truncate(tss(s, .colorop));
@@ -1611,14 +1656,6 @@ fn uploadUniforms(p: *Prog) void {
     if (p.u_fogcolor >= 0) {
         const v = argbVec(rs(.fogcolor));
         if (uniNew(p, &v)) gl.glUniform4fv(p.u_fogcolor, 1, &v);
-    }
-    if (p.u_flow >= 0) {
-        // The waterfall's flow (genFs): game frames at 30 a second, 0.35 texture lengths a second,
-        // wrapped here in f64 so the phase never jumps (the game's own scroll wraps at 1). fr_t
-        // is the part of a game frame an in-between frame is at, so it flows on those too.
-        const t = (@as(f64, @floatFromInt(frame)) + fr_t) / 30.0 * 0.35;
-        const v = [2]f32{ @floatCast(@mod(t, 1.0)), @floatCast(@mod(t * 0.73, 1.0)) };
-        if (uniNew(p, &v)) gl.glUniform2fv(p.u_flow, 1, &v);
     }
     if (p.u_tf >= 0) {
         const v = argbVec(rs(.texturefactor));
@@ -2024,6 +2061,7 @@ fn extend2d(verts: [*]const u8, stride: u32, n: u32, xprim: u32) ?[]const u8 {
     ext_buf.appendSlice(alloc, verts[0 .. n * stride]) catch return null;
     const v = ext_buf.items;
     const off: f32 = @floatFromInt((bbw() - 640) / 2);
+    const off_r = @as(f32, @floatFromInt(bbw() - 640)) - off; // the pillars total an odd 213: the right one is a pixel wider
     const f = struct {
         fn at(b: []u8, i: usize) *align(1) f32 {
             return @ptrCast(b[i..][0..4]);
@@ -2066,13 +2104,46 @@ fn extend2d(verts: [*]const u8, stride: u32, n: u32, xprim: u32) ?[]const u8 {
         for (0..ntc) |c| grad[c] = (f(v, b * stride + tc + 4 * c).* - f(v, ai * stride + tc + 4 * c).*) / dx;
         for (g..g + group) |i| {
             const x = f(v, i * stride);
-            const d: f32 = if (x.* <= 0.5) -off else if (x.* >= 639) off else continue;
+            const d: f32 = if (x.* <= 0.5) -off else if (x.* >= 639) off_r else continue;
             x.* += d;
             for (0..ntc) |c| f(v, i * stride + tc + 4 * c).* += d * grad[c];
         }
     }
     ext_buf.appendSlice(alloc, ext_tail.items) catch return null;
     return ext_buf.items;
+}
+
+var row_buf: std.ArrayList(u8) = .empty;
+
+/// 2D that ends at the bottom of the screen reaches the buffer's last row. The
+/// game stops some of it a row short, at y 479 (the menus' lower band runs from
+/// 352 to 479, the upper one's 0 to 127 mirrored), which left a line of the
+/// layer beneath. And the rows the scale adds sit up to 1 - 1/scale below the
+/// last guest pixel centre (479): past the end of a quad drawn to 479.5, and
+/// past where a flipped tile's texture wraps (the title's lower border, v 0.99
+/// to -0.01). A quad ending in that row or on the edge has its bottom vertices
+/// moved to 480 plus that much, so those rows show what the guest's last row
+/// would. Returns the edited vertices, or null when no quad ends there.
+fn bottom2d(verts: [*]const u8, stride: u32, n: u32, xprim: u32) ?[]const u8 {
+    const group: u32 = if (xprim == 8) 4 else if (n <= 6) n else return null;
+    const to = 481 - 1 / @as(f32, @floatFromInt(scale));
+    var out: ?[]u8 = null;
+    var g: u32 = 0;
+    while (g + group <= n) : (g += group) {
+        var hi: f32 = -1e9;
+        for (g..g + group) |i| hi = @max(hi, std.mem.bytesToValue(f32, verts[i * stride + 4 ..][0..4]));
+        if (hi < 479 or hi > 480 or hi == to) continue;
+        if (out == null) {
+            row_buf.clearRetainingCapacity();
+            row_buf.appendSlice(alloc, verts[0 .. n * stride]) catch return null;
+            out = row_buf.items;
+        }
+        for (g..g + group) |i| {
+            const y: *align(1) f32 = @ptrCast(out.?[i * stride + 4 ..][0..4]);
+            if (y.* == hi) y.* = to;
+        }
+    }
+    return out;
 }
 
 /// Translate a vertex program's microcode once; genVs needs the result.
@@ -2102,14 +2173,6 @@ fn prepareDraw() ?*Prog {
     const rs = d3d.rs;
     k.spec_add = @intFromBool(rs(.specularenable) != 0);
     k.fog = @intFromBool(rs(.fogenable) != 0);
-    // Fog 2: Tower of Water's waterfall, the stage's only fogged layer added on top (m007 is
-    // story stage 7). Its strips wind both ways, so culling dropped half of them (the shards);
-    // drawn from both sides as alpha-blended sheets (premultiplied, see genFs).
-    if (k.fog != 0 and rs(.alphablendenable) != 0 and rs(.destblend) == gl.GL_ONE and d.stage7) {
-        k.fog = 2;
-        gl.glDisable(gl.GL_CULL_FACE);
-        gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
-    }
     k.fog_table = @intFromBool(k.fog != 0 and rs(.fogtablemode) != 0 and k.vs == 0);
     k.alpha_test = @intFromBool(rs(.alphatestenable) != 0);
     k.alpha_func = if (k.alpha_test != 0) @truncate(rs(.alphafunc) -% 0x200) else 0;
@@ -2150,9 +2213,12 @@ fn draw(xprim: u32, n: u32, idx: ?[*]align(1) const u16, up: ?[*]const u8, up_st
     if (n == 0) return;
     const t0 = nowMs();
     defer stats.draw_ms += @floatCast(nowMs() - t0);
+    // The texture stage states set since the last draw: on the console this draw's
+    // lazy flush writes them, into the recording when there is one (see replay).
+    const dirty = if (d3d.state_snap == null) d3d.takeTssDirty() else 0;
     if (rec_cur) |ri| {
         if (up != null) return sayOnce("DrawVerticesUP inside a recorded pushbuffer skipped");
-        return recordDraw(ri, xprim, n, idx, base);
+        return recordDraw(ri, xprim, n, idx, base, dirty);
     }
     if (!ready()) return;
     frameDraw(xprim, n, idx, up, up_stride, base);
@@ -2225,16 +2291,28 @@ fn drawGl(xprim: u32, n: u32, idx: ?[*]align(1) const u16, up: ?[*]const u8, up_
         var bytes = (hi - lo + 1) * stride;
         const xs = if (p.key.rhw != 0) xSpan(src, stride, hi - lo + 1) else [2]f32{ 1, 1 };
         if (logging and p.key.rhw != 0) std.debug.print("       x={d:.1}..{d:.1} n={d} prim={d} idx={}\n", .{ xs[0], xs[1], n, xprim, idx != null });
+        // 2D ending at the bottom of the screen reaches the last row (bottom2d). Not a draw
+        // of a render target: a post effect's copy of the screen keeps its scale.
+        if (p.key.rhw != 0 and target_fbo == fbo and idx == null and for (d.tex) |t| {
+            if (t.rt) break false;
+        } else true) if (bottom2d(src, stride, n, xprim)) |b2| {
+            src = b2.ptr;
+        };
         // 2D at a screen edge reaches the wide buffer's edge (backgrounds, banners, tiled
         // pictures, fades, letterbox bars); one spanning the width that extend2d cannot
         // edit, or that draws a back buffer copy back (it holds the whole buffer), stretches.
+        // A copy not laid on the screen from its left edge (the title's growing ripple) keeps
+        // its 4:3 place and size, but is not cut off at the 4:3 picture's edges.
         // A movie frame stays 4:3 (isMovie).
         if (p.key.rhw != 0 and target_fbo == fbo and wide() > 1 and (xs[0] <= 0.5 or xs[1] >= 639) and !d.tex[0].movie) {
-            const copy = for (d.tex) |t| {
-                if (t.copy or (xs[0] <= 0.5 and xs[1] >= 639 and t.still)) break true;
-            } else false;
-            const ext = if (!copy and idx == null and vp.x == 0 and vp.w == 640) extend2d(src, stride, n, xprim) else null;
-            if (logging) std.debug.print("       edge: copy={} ext={}\n", .{ copy, ext != null });
+            var copy = false;
+            var still = false;
+            for (d.tex) |t| {
+                copy = copy or t.copy;
+                still = still or (xs[0] <= 0.5 and xs[1] >= 639 and t.still);
+            }
+            const ext = if (idx != null or vp.x != 0 or vp.w != 640) null else if (copy and @abs(xs[0]) > 0.5) src[0..bytes] else if (copy or still) null else extend2d(src, stride, n, xprim);
+            if (logging) std.debug.print("       edge: copy={} still={} ext={}\n", .{ copy, still, ext != null });
             if (ext) |e| {
                 src = e.ptr;
                 bytes = @intCast(e.len);
@@ -2320,7 +2398,7 @@ fn drawGl(xprim: u32, n: u32, idx: ?[*]align(1) const u16, up: ?[*]const u8, up_
 // ponytail: only constants blend (camera, objects, bones); vertex data the CPU
 // writes each frame (particles, 2D) shows at the newer frame's positions.
 
-var fr_step: f64 = present_period; // ms between shown frames
+var fr_step: f64 = 1000.0 / 30.0; // ms between shown frames
 var fr_pass_ms: f64 = 0; // what drawing one in-between costs, averaged
 var fr_slow = false; // an in-between costs too much to fit one
 var fr_said: u32 = 0;
@@ -2358,14 +2436,13 @@ const FDraw = struct {
     vp: Viewport,
     tgt: Tgt,
     wide: bool, // 3D stretches across the wide back buffer (wideNow)
-    stage7: bool,
     key: u64,
     mesh: u64 = 0, // its mesh cache key, once drawGl() has worked it out
     joined: bool = false, // merged into the draw before it
     seen: bool = false, // drawn once already
 };
 /// `copy`: CopyRects of host pixels `s` (x1, y1, x2, y2) of target `src` over all of target `dst`;
-/// `depth`: its depth and stencil instead (setRenderTarget).
+/// `depth`: its depth instead (setRenderTarget).
 const FOp = union(enum) { draw: FDraw, clear: struct { c: Clear, tgt: Tgt }, copy: struct { src: u32, s: [4]i32, dst: u32, d: [2]i32, depth: bool = false } };
 const Frame = struct {
     ops: std.ArrayList(FOp) = .empty,
@@ -2377,7 +2454,11 @@ const Frame = struct {
     resolved: usize = 0, // ops frameResolve has done
     stats: Stats = .{},
     eye: [3]f32 = .{ 0, 0, 0 },
-    id: u32 = 0,
+    player: [3]f32 = .{ 0, 0, 0 },
+    yaw: f32 = 0, // the camera's
+    level: i32 = -1,
+    id: u32 = 0, // under a test harness, the tick it shows
+    shots: u32 = 0, // pictures of it to write (harness.shots)
 
     fn reset(f: *Frame) void {
         f.ops.clearRetainingCapacity();
@@ -2441,7 +2522,7 @@ pub fn frRate() void {
         const m = sdl.SDL_GetCurrentDisplayMode(sdl.SDL_GetDisplayForWindow(window));
         hz = if (m != null and m.*.refresh_rate > 1) m.*.refresh_rate else 60;
     }
-    const step = if (hz > 30) 1000.0 / hz else present_period;
+    const step = if (hz > 30) 1000.0 / hz else 1000.0 / logic_rate.play;
     if (step != fr_step) std.debug.print("[GL] showing {d:.2} frames a second\n", .{1000.0 / step});
     fr_step = step;
 }
@@ -2489,7 +2570,6 @@ fn frameDraw(xprim: u32, n: u32, idx: ?[*]align(1) const u16, up: ?[*]const u8, 
         .vp = vp,
         .tgt = .{ .rt = target_rt, .z = target_z },
         .wide = wideNow(),
-        .stage7 = mem32(0x13DAC08) == 7,
         .key = 0,
     };
     for (&d.tex, stage_tex) |*r, t| r.* = texRef(t);
@@ -2794,7 +2874,6 @@ fn setTarget(t: Tgt) void {
 fn frameReplay(prev: ?*const Frame, cur: *Frame, from: usize, to: usize, t: f32) void {
     const t0 = nowMs();
     fid = cur.id;
-    fr_t = t;
     logging = fr_final and drawlog_frame == frame + 1;
     const bytes = cur.bytes.items.ptr;
     var from0: [4]u32 = @splat(no_op);
@@ -2813,8 +2892,11 @@ fn frameReplay(prev: ?*const Frame, cur: *Frame, from: usize, to: usize, t: f32)
             gl.glColorMask(1, 1, 1, 1);
             gl.glDepthMask(1);
             gl.glStencilMask(0xFF);
+            // Depth alone: ANGLE's D3D11 backend does a scaled depth + stencil blit on
+            // the CPU (staging copies, mapped: 6 ms a copy, every pass of a dash
+            // attack), depth alone with a shader (0.01 ms). See setRenderTarget.
             if (c.depth)
-                gl.glBlitFramebuffer(c.s[0], c.s[1], c.s[2], c.s[3], 0, 0, c.d[0], c.d[1], gl.GL_DEPTH_BUFFER_BIT | gl.GL_STENCIL_BUFFER_BIT, gl.GL_NEAREST)
+                gl.glBlitFramebuffer(c.s[0], c.s[1], c.s[2], c.s[3], 0, 0, c.d[0], c.d[1], gl.GL_DEPTH_BUFFER_BIT, gl.GL_NEAREST)
             else
                 gl.glBlitFramebuffer(c.s[0], c.s[1], c.s[2], c.s[3], 0, 0, c.d[0], c.d[1], gl.GL_COLOR_BUFFER_BIT, gl.GL_LINEAR);
         },
@@ -2834,6 +2916,13 @@ fn frameReplay(prev: ?*const Frame, cur: *Frame, from: usize, to: usize, t: f32)
                     lerpInto(@as(*[160]f32, @ptrCast(&xf)), @as(*const [160]f32, @ptrCast(&pf.xfs.items[q.xf])), @as(*const [160]f32, @ptrCast(&cur.xfs.items[d.xf])), t);
                     // A sprite sheet's cell (the particle program's c159) is a step, not a slide.
                     if (d.vsi != 0 and programs.items[d.vsi - 1].hash == 0xA8A1DBCD) vsc[159] = cur.consts.items[d.vsc][159];
+                    // The water program adds c159..c162 to its four texture coordinates: scrolls
+                    // the game wraps at 1, so they go the short way round, not back across.
+                    if (d.vsi != 0 and programs.items[d.vsi - 1].hash == 0x3D4A4D8D) for (159..163) |c| for (0..2) |j| {
+                        const a = pf.consts.items[q.vsc][c][j];
+                        const step = cur.consts.items[d.vsc][c][j] - a;
+                        vsc[c][j] = a + (step - @round(step)) * t;
+                    };
                 }
             }
             fr_d = d;
@@ -2928,7 +3017,6 @@ fn waitServing(t: f64) void {
 
 /// Game frames shown (render thread).
 pub var frame: u32 = 0;
-var fr_t: f32 = 1; // how far into the game frame the replay being drawn is
 
 /// Frame whose draws are logged: RECOMP_GL_DRAWLOG=<frame>, or the frame after
 /// logs\drawlog appears (deleted at once; also takes a RECOMP_SHOT-style shot).
@@ -2937,7 +3025,7 @@ var drawlog_frame: u32 = 0;
 /// The render thread: takes each frame the game thread finishes, shows it at
 /// in-between times inside its 30 Hz slot and as recorded at the slot's end.
 fn renderThread() void {
-    const ok = glInit();
+    const ok = !harness.no_pictures and glInit();
     lock();
     state = if (ok) .ready else .failed;
     wake();
@@ -2947,9 +3035,12 @@ fn renderThread() void {
         lock();
         while (pending == null) {
             const idle = sync_req == null;
-            if (idle) wait(10);
+            if (idle) wait(if (harness.on) 1 else 10); // a test's menu input is waiting for us
             unlock();
-            if (idle) pumpEvents() else serveSync();
+            if (idle) {
+                pumpEvents();
+                serveMenus();
+            } else serveSync();
             lock();
         }
         returned = fr_prev;
@@ -2967,8 +3058,19 @@ fn renderThread() void {
         tex_dead.clearRetainingCapacity();
         runUploads(cur);
         frameResolve(cur, cur.ops.items.len);
-        const due = last_present + present_period;
-        if (last_present != 0 and fr_step < present_period and fr_prev.ops.items.len != 0) {
+        const period = if (harness.on) harness.period_ms else 1000.0 / @atomicLoad(f64, &logic_rate.hz, .monotonic);
+        const due = last_present + period;
+        if (cur.shots > 1 and fr_prev.ops.items.len != 0) {
+            frameMatch(fr_prev, cur);
+            for (1..cur.shots) |i| {
+                blitFbo(hold[hold_at].fbo, fbo);
+                frameReplay(fr_prev, cur, 0, cur.ops.items.len, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(cur.shots)));
+                sync_have = 0;
+                blitWindow(fbo);
+                writeShot("logs/shot_{d}_{d}of{d}.bmp", .{ cur.id, i, cur.shots }) catch {};
+            }
+        }
+        if (last_present != 0 and fr_step < period and fr_prev.ops.items.len != 0) {
             frameMatch(fr_prev, cur);
             // Evenly spaced beats many: when one in-between takes longer to draw
             // than one refresh, they show every second (third...) one.
@@ -2980,18 +3082,19 @@ fn renderThread() void {
             while (next < due - slot * 0.5) : (next = @max(shown_at + slot, nowMs() + fr_pass_ms)) {
                 serveSync();
                 const t0 = nowMs();
+                if (harness.on) host.sleepMs(@atomicRmw(u32, &harness.slow_pass, .Xchg, 0, .monotonic));
                 blitFbo(hold[hold_at].fbo, fbo);
-                frameReplay(fr_prev, cur, 0, cur.ops.items.len, @floatCast((next - last_present) / present_period));
+                frameReplay(fr_prev, cur, 0, cur.ops.items.len, @floatCast((next - last_present) / period));
                 sync_have = 0;
                 blitWindow(fbo);
-                fr_pass_ms = pacer.cost(fr_pass_ms, nowMs() - t0, present_period);
+                fr_pass_ms = pacer.cost(fr_pass_ms, nowMs() - t0, period);
                 waitServing(next);
                 swapWindow();
                 shown_at = nowMs(); // with vsync the swap returns at the vblank
             }
-            if (shown_at == last_present) fr_pass_ms = pacer.cost(fr_pass_ms, null, present_period);
+            if (shown_at == last_present) fr_pass_ms = pacer.cost(fr_pass_ms, null, period);
             // For reports of a game stuck at 30 shown frames (issue #15).
-            const slow = slot * 1.5 >= present_period;
+            const slow = slot * 1.5 >= period;
             if (slow != fr_slow and fr_said < 20) {
                 fr_said += 1;
                 std.debug.print("[GL] in-between frames {s}: one costs {d:.1} ms\n", .{ if (slow) "off" else "on", fr_pass_ms });
@@ -3005,22 +3108,76 @@ fn renderThread() void {
         };
         if (remove("logs/drawlog") == 0) drawlog_frame = frame + 1;
         blitWindow(hold[1 - hold_at].fbo);
-        if (frame == drawlog_frame) writeShot() catch {} else maybeShot();
+        if (frame == drawlog_frame) writeShot("logs/frame_{d}.bmp", .{frame}) catch {} else maybeShot();
+        if (cur.shots != 0) writeShot("logs/shot_{d}_{d}of{d}.bmp", .{ cur.id, cur.shots, cur.shots }) catch {};
         if (last_present != 0) waitServing(due);
         swapWindow();
         const now = nowMs();
         // On the vblank grid while on time, so sleep overshoot does not add up.
-        last_present = if (now - due < present_period) due else now;
+        // At a logic rate a frame may be up to `catch_up` late: the next ones come
+        // early until the game is back on time. One period was all of the slack, and
+        // at 60 a 17 ms hitch (a swap that waits two refreshes) was game time lost.
+        last_present = pacer.anchor(now, due, if (logic_rate.on and !harness.on) catch_up else period);
+        frameLog(cur);
         frameStats(cur);
+        @atomicStore(u32, &drawn, cur.id, .release);
         if (frame % 256 == 0) meshSweep();
         // Debug menu pause or the settings page: show this frame until resumed or stepped.
+        // The sound chip stops with the game: left running it plays the music
+        // until its stream runs out, and looping effects for good.
+        var held = false;
         while (debug_menu.holdFrame()) {
+            if (!held) mcpx_apu_host_pause(1);
+            held = true;
             serveSync();
+            serveMenus();
             showFbo(hold[1 - hold_at].fbo);
-            host.sleepMs(10);
+            host.sleepMs(if (harness.on) 1 else 10);
         }
+        if (held) mcpx_apu_host_pause(0);
     }
 }
+
+extern fn mcpx_apu_host_pause(paused: c_int) void; // xboxrecomp/src/apu/apu_core.c
+
+/// RECOMP_FRAME_LOG=1 (settings.ini: frame_log = 1): what every game frame cost and where the
+/// player and the camera were, a line each, for tests/e2e/perf.py to map. Before frameStats.
+fn frameLog(f: *const Frame) void {
+    const log = struct {
+        var file: ?*std.c.FILE = null;
+        var tried = false;
+        var at: f64 = 0;
+    };
+    if (!log.tried) {
+        log.tried = true;
+        if (std.c.getenv("RECOMP_FRAME_LOG")) |e| if (e[0] != '0') {
+            host.mkdir("logs");
+            log.file = std.c.fopen("logs/frames.csv", "w");
+            csv(log.file, "frame,level,x,y,z,eye_x,eye_y,eye_z,yaw,game_ms,render_ms,total_ms,longest_gap_ms,shown,draws,uploads\n", .{});
+        };
+    }
+    if (log.file == null) return;
+    const now = nowMs();
+    defer log.at = now;
+    if (log.at == 0) return;
+    csv(log.file, "{d},{d},{d:.0},{d:.0},{d:.0},{d:.0},{d:.0},{d:.0},{d:.3},{d:.2},{d:.2},{d:.2},{d:.2},{d},{d},{d}\n", .{
+        f.id,           f.level,          f.player[0], f.player[1], f.player[2],     f.eye[0],        f.eye[1], f.eye[2], f.yaw,
+        f.stats.work_ms, rstats.render_ms, now - log.at, frame_gap,   shown - frame_shown, f.stats.draws, rstats.uploads,
+    });
+    frame_gap = 0;
+    frame_shown = shown;
+}
+var frame_gap: f64 = 0; // longest time between shown frames since the last line
+var frame_shown: u32 = 0;
+
+fn csv(file: ?*std.c.FILE, comptime fmt: []const u8, args: anytype) void {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    if (file) |o| _ = std.c.fwrite(line.ptr, 1, line.len, o);
+    // Whole at every end of the game, a kill too.
+    if (file) |o| _ = fflush(o);
+}
+extern "c" fn fflush(*std.c.FILE) c_int;
 
 /// `last` for the debug menu, and RECOMP_FPS=1: game frames and shown frames
 /// per second, guest work per frame (and the part inside draw()), draws per
@@ -3069,8 +3226,20 @@ fn frameStats(f: *const Frame) void {
 /// A frame again (paused). logs\drawlog then saves only the shot (the menus).
 fn showFbo(src: gl.GLuint) void {
     blitWindow(src);
-    if (remove("logs/drawlog") == 0) writeShot() catch {};
+    if (remove("logs/drawlog") == 0) writeShot("logs/frame_{d}.bmp", .{frame}) catch {};
     swapWindow();
+}
+
+/// The test harness's input for our menus, then the menus drawn over the frame on show:
+/// twice, as a click's command changes them in the next one.
+fn serveMenus() void {
+    if (!harness.menusAsked()) return;
+    pumpEvents();
+    showFbo(hold[1 - hold_at].fbo);
+    blitWindow(hold[1 - hold_at].fbo);
+    if (harness.menusPicture()) writeShot("logs/menu.bmp", .{}) catch {};
+    swapWindow();
+    harness.menusDone();
 }
 
 var swap_at: f64 = 0;
@@ -3080,7 +3249,10 @@ fn swapWindow() void {
     swapBuffers();
     shown += 1;
     const now = nowMs();
-    if (swap_at != 0) swap_gap = @max(swap_gap, now - swap_at);
+    if (swap_at != 0) {
+        swap_gap = @max(swap_gap, now - swap_at);
+        frame_gap = @max(frame_gap, now - swap_at);
+    }
     swap_at = now;
     pumpEvents();
 }
@@ -3097,8 +3269,11 @@ fn blitWindow(src: gl.GLuint) void {
     gl.glClearColor(0, 0, 0, 1);
     gl.glClear(gl.GL_COLOR_BUFFER_BIT);
     const bw: i32 = @intCast(bbw());
-    const w: i32 = @min(sz[0], @divTrunc(sz[1] * bw, 480));
-    const h: i32 = @divTrunc(w * 480, bw);
+    // The picture's aspect, not the buffer's: 853 columns are a third of a pixel short of
+    // 16:9, which left a black column at the right of a 16:9 window.
+    const aspect = 640.0 * wide() / 480.0;
+    const w: i32 = @min(sz[0], @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(sz[1])) * aspect))));
+    const h: i32 = @min(sz[1], @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(w)) / aspect))));
     const x = @divTrunc(sz[0] - w, 2);
     const y = @divTrunc(sz[1] - h, 2);
     gl.glBlitFramebuffer(0, 0, bw * @as(i32, @intCast(scale)), @intCast(480 * scale), x, y + h, x + w, y, gl.GL_COLOR_BUFFER_BIT, gl.GL_LINEAR);
@@ -3111,11 +3286,11 @@ fn maybeShot() void {
     const spec = std.mem.span(std.c.getenv("RECOMP_SHOT") orelse return);
     var it = std.mem.tokenizeScalar(u8, spec, ',');
     while (it.next()) |t| {
-        if ((std.fmt.parseInt(u32, t, 10) catch continue) == frame) return writeShot() catch {};
+        if ((std.fmt.parseInt(u32, t, 10) catch continue) == frame) return writeShot("logs/frame_{d}.bmp", .{frame}) catch {};
     }
 }
 
-fn writeShot() !void {
+fn writeShot(comptime path: []const u8, args: anytype) !void {
     const sz = clientSize();
     const w: u32 = @intCast(sz[0]);
     const h: u32 = @intCast(sz[1]);
@@ -3135,7 +3310,7 @@ fn writeShot() !void {
     std.mem.writeInt(u16, hdr[26..28], 1, .little);
     std.mem.writeInt(u16, hdr[28..30], 32, .little);
     var name_buf: [64]u8 = undefined;
-    const name = try std.fmt.bufPrintSentinel(&name_buf, "logs/frame_{d}.bmp", .{frame}, 0);
+    const name = try std.fmt.bufPrintSentinel(&name_buf, path, args, 0);
     const f = std.c.fopen(name, "wb") orelse return error.Open;
     defer _ = std.c.fclose(f);
     _ = std.c.fwrite(&hdr, 1, hdr.len, f);
@@ -3211,18 +3386,28 @@ var last_present: f64 = 0;
 /// does, so presents are held to the title's rate or it runs at 1000 fps.
 /// Otogi's CreateDevice (0x159D0) asks for FullScreen_PresentationInterval
 /// 0x80000002: every second vblank of 60 Hz, at once when late. Its game
-/// logic steps once per frame, so 30 Hz is its speed.
-const present_period = 1000.0 / 30.0;
+/// logic steps once per frame, so 30 Hz is its speed (logic_rate.zig for others).
+const catch_up = 100; // ms
 var last_swap_end: f64 = 0;
+
 export fn sub_000F4D00() void {
     if (last_swap_end != 0) stats.work_ms = @floatCast(nowMs() - last_swap_end);
     stats.queued = .{ mem32(0x1E69A8), mem32(0x1E69AC) };
     defer last_swap_end = nowMs();
+    defer harness.tick();
+    defer cheats.tick();
+    logic_rate.tick(mem32(g_esp));
+    harness.swap_from = mem32(g_esp);
     sub_000F4D00_gen();
     if (!ready()) return;
     build.stats = stats;
+    build.shots = harness.shots;
     stats = .{};
     build.eye = .{ d3d.memf(0x1386AB4), d3d.memf(0x1386AB8), d3d.memf(0x1386ABC) };
+    build.yaw = d3d.memf(0x1386AC4);
+    build.player = .{ d3d.memf(0x13C9210), d3d.memf(0x13C9214), d3d.memf(0x13C9218) };
+    // -1 outside a level (cheats.zig, tests/e2e/otogi.py live()).
+    build.level = if (mem32(0x13D8BB0) != 0 and mem32(0x1D80EC) == 0xFFFFFFFF) @bitCast(mem32(0x2F5788)) else -1;
     gframe += 1;
     // The frame goes to the render thread once it has shown the one before
     // (that wait is the 30 Hz pacing); the one before that comes back to fill.
@@ -3236,6 +3421,16 @@ export fn sub_000F4D00() void {
     build.id = gframe;
     vsc_dirty = true;
     xf_dirty = true;
+}
+
+/// The last frame drawn; the game thread is one or two ahead.
+var drawn: u32 = 0;
+
+/// Wait until every frame handed over is drawn, and its pictures written (game
+/// thread, for the test harness).
+pub fn finishDrawing() void {
+    if (state != .ready) return;
+    while (@atomicLoad(u32, &drawn, .acquire) != gframe - 1) host.sleepMs(1);
 }
 
 /// D3DDevice_Clear(Count, pRects, Flags, Color, Z, Stencil).
@@ -3352,8 +3547,13 @@ fn rtCreate(w: u32, h: u32) void {
 /// Passed the back buffer's Z surface (the dash's after-image pass draws
 /// Raikoh so), its depth starts as a copy of the back buffer's: the game never
 /// clears it, as on the Xbox it is the scene's, and the character failed every
-/// depth test against our own, never-cleared one.
-/// ponytail: the depth the target draws does not go back to the back buffer.
+/// depth test against our own, never-cleared one. Not its stencil: the game
+/// clears the back buffer's stencil just before and draws into the target with
+/// stencil func ALWAYS (m000), so what the target starts with is never read.
+/// ponytail: the depth and stencil the target draws do not go back to the back
+/// buffer. The stencil should: Raikoh writes 1 where he draws (REPLACE), and the
+/// after-image is then drawn on the back buffer through stencil EQUAL 1 and
+/// NOTEQUAL 1 (docs/notes/game-runtime/dash-attack-raikoh-invisible.md).
 export fn sub_000F7CF0() void {
     const s = arg(0);
     const z = arg(1);
@@ -3659,15 +3859,17 @@ export fn sub_000F7080() void {
 // rewriting its per-object constants. Draws are replaced here, so the guest
 // pushbuffer holds no draws; record the calls on the host instead and replay
 // them. A replayed draw sees the state as recorded where the recording
-// changed it (against the state at BeginPushBuffer) or set it (a render state's
-// method in the guest pushbuffer, even to the value it had), the live state
-// elsewhere.
+// changed it (against the state at BeginPushBuffer) or set it, even to the
+// value it had (a render state's method in the guest pushbuffer; a deferred
+// texture stage state's dirty flag, which the recorded draw's lazy flush would
+// have written out), the live state elsewhere.
 
-const PbDraw = struct { prim: u32, n: u32, idx: ?[*]align(1) const u16, base: u32, tex: [4]u32, vs: u32, ps: u32, vb: [4]u32, stride: [4]u32, set: u128, state: [d3d.STATE_WORDS]u32 };
+const PbDraw = struct { prim: u32, n: u32, idx: ?[*]align(1) const u16, base: u32, tex: [4]u32, vs: u32, ps: u32, vb: [4]u32, stride: [4]u32, set: u128, dirty: u32, state: [d3d.STATE_WORDS]u32 };
 const PbOp = union(enum) { vsc: struct { reg: i32, n: u32, va: u32 }, draw: PbDraw };
 // put: how far the guest pushbuffer has been scanned; set: the render states
-// it has set so far (d3d.statesSet).
-const PbRec = struct { pb: u32, base: [d3d.STATE_WORDS]u32, ops: std.ArrayList(PbOp), put: u32 = 0, set: u128 = 0 };
+// it has set so far (d3d.statesSet); dirty: the texture stage flags its draws
+// have flushed so far (d3d.tssFlag).
+const PbRec = struct { pb: u32, base: [d3d.STATE_WORDS]u32, ops: std.ArrayList(PbOp), put: u32 = 0, set: u128 = 0, dirty: u32 = 0 };
 var pb_recs: std.ArrayList(PbRec) = .empty;
 var rec_cur: ?usize = null;
 
@@ -3678,7 +3880,7 @@ fn pbFind(pb: u32) ?usize {
 
 /// Indices go into the pushbuffer on the console, so the title may free its
 /// copy once recorded (and memory is reused): keep our own.
-fn recordDraw(ri: usize, xprim: u32, n: u32, idx: ?[*]align(1) const u16, base: u32) void {
+fn recordDraw(ri: usize, xprim: u32, n: u32, idx: ?[*]align(1) const u16, base: u32, dirty: u32) void {
     const own: ?[*]align(1) const u16 = if (idx) |ix| blk: {
         const c = alloc.alloc(u16, n) catch return;
         for (c, 0..) |*v, i| v.* = ix[i];
@@ -3688,8 +3890,9 @@ fn recordDraw(ri: usize, xprim: u32, n: u32, idx: ?[*]align(1) const u16, base: 
     const put = d3d.mem32(d3d.mem32(d3d.DEVICE_PTR));
     if (put > r.put) r.set |= d3d.statesSet(@as([*]align(1) const u32, @ptrCast(d3d.ptr(r.put)))[0 .. (put - r.put) / 4]);
     r.put = put;
+    r.dirty |= dirty;
     const op = r.ops.addOne(alloc) catch return;
-    op.* = .{ .draw = .{ .prim = xprim, .n = n, .idx = own, .base = base, .tex = stage_tex, .vs = vshader, .ps = pshader, .vb = stream_vb[0..4].*, .stride = stream_stride[0..4].*, .set = r.set, .state = undefined } };
+    op.* = .{ .draw = .{ .prim = xprim, .n = n, .idx = own, .base = base, .tex = stage_tex, .vs = vshader, .ps = pshader, .vb = stream_vb[0..4].*, .stride = stream_stride[0..4].*, .set = r.set, .dirty = r.dirty, .state = undefined } };
     d3d.stateBlock(&op.draw.state);
 }
 
@@ -3704,7 +3907,7 @@ fn replay(r: *const PbRec) void {
         .draw => |*d| {
             for (&eff, live, d.state, r.base, 0..) |*e, l, s, b, i| {
                 const bit = i -% (128 + d3d.simple_first);
-                e.* = if (s != b or (bit < 128 and d.set >> @intCast(bit) & 1 != 0)) s else l;
+                e.* = if (s != b or (bit < 128 and d.set >> @intCast(bit) & 1 != 0) or d.dirty & d3d.tssFlag(i) != 0) s else l;
             }
             // The pixel shader block (its constants) goes with the recorded shader.
             @memcpy(eff[128..][0..PsDef.texture_modes + 1], d.state[128..][0..PsDef.texture_modes + 1]);
@@ -3734,6 +3937,7 @@ export fn sub_000FA990() void {
     d3d.stateBlock(&pb_recs.items[i].base);
     pb_recs.items[i].put = d3d.mem32(d3d.mem32(d3d.DEVICE_PTR));
     pb_recs.items[i].set = 0;
+    pb_recs.items[i].dirty = 0;
     rec_cur = i;
 }
 

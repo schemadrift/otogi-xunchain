@@ -7,12 +7,24 @@
 #include <GLES3/gl3.h>
 #include <SDL3/SDL.h>
 #include <stdlib.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 static SDL_Window* window;
 static int win_w, win_h;
 static char gpu_name[128];
 static Rml::Context* context;
 static Rml::ElementDocument* doc;
+
+// SteamOS's Game Mode (gamescope): fullscreen, no title bar, sized from the
+// screen's height (a Deck's 800 rows are 1 dp each). OTOGI_CONSOLE=1 forces it.
+static bool console;
+static bool isConsole() {
+    const char *o = getenv("OTOGI_CONSOLE"), *g = getenv("SteamGamepadUI"), *d = getenv("XDG_CURRENT_DESKTOP");
+    return (o && *o == '1') || (g && *g == '1') || (d && strcmp(d, "gamescope") == 0);
+}
+static void setDp() { context->SetDensityIndependentPixelRatio(console ? win_h / 800.f : SDL_GetWindowDisplayScale(window)); }
 
 // OTOGI_UI_LOG=<file>: RmlUi's warnings and errors there (bad markup or styles).
 class System : public SystemInterface_SDL {
@@ -108,6 +120,8 @@ extern "C" bool ui_init(const char* title, int w, int h) {
     SDL_GL_SetSwapInterval(1);
     SDL_SetWindowMinimumSize(window, (int)(880 * scale), (int)(600 * scale));
     SDL_SetWindowHitTest(window, hitTest, nullptr);
+    console = isConsole();
+    if (console) SDL_SetWindowFullscreen(window, true);
     snprintf(gpu_name, sizeof gpu_name, "%s", (const char*)glGetString(GL_RENDERER));
 
     sys = new System(window);
@@ -122,15 +136,17 @@ extern "C" bool ui_init(const char* title, int w, int h) {
     SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
     context = Rml::CreateContext("main", {win_w, win_h});
     if (!context) return false;
-    context->SetDensityIndependentPixelRatio(SDL_GetWindowDisplayScale(window));
+    setDp();
     renderer->SetViewport(win_w, win_h);
     return true;
 }
 
 extern "C" bool ui_load(const char* path) {
     doc = context->LoadDocument(path);
-    if (doc) doc->Show();
-    return doc != nullptr;
+    if (!doc) return false;
+    doc->SetClass("console", console);
+    doc->Show();
+    return true;
 }
 
 // ── Controller: d-pad/stick move focus, A clicks, B is "back", LB/RB switch pages
@@ -138,6 +154,7 @@ static SDL_Gamepad* gamepad;
 static void pad() {
     enum { UP = 1, DOWN = 2, LEFT = 4, RIGHT = 8, A = 16, B = 32, LB = 64, RB = 128 };
     static int held;
+    static bool wait = true; // at the start and after another window was active: until every button is up
     static Uint64 next_repeat;
     if (!gamepad) return;
     auto btn = [](SDL_GamepadButton x) { return SDL_GetGamepadButton(gamepad, x); };
@@ -147,13 +164,37 @@ static void pad() {
             (btn(SDL_GAMEPAD_BUTTON_SOUTH) ? A : 0) | (btn(SDL_GAMEPAD_BUTTON_EAST) ? B : 0) |
             (btn(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) ? LB : 0) | (btn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ? RB : 0);
     // Only while the launcher is the active window: not while playing the game.
-    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) return (void)(held = b);
+    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) return (void)(wait = true);
+    // A button still down from before (the A that quit the game) is not a press here.
+    if (wait && b) return;
+    wait = false;
+    // A pad row in Settings catches the next button (Zig: logic.pad_slots' order). Sent
+    // before the clicks below, which Zig ignores for a button it just took.
+    {
+        static int slots_prev;
+        const SDL_GamepadButton order[16] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+                                             SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+                                             SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_LEFT_STICK,
+                                             SDL_GAMEPAD_BUTTON_RIGHT_STICK};
+        int slots = 0;
+        for (int i = 0; i < 16; i++) slots |= (order[i] != SDL_GAMEPAD_BUTTON_INVALID && btn(order[i])) << i;
+        if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > dead) slots |= 1 << 6;
+        if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > dead) slots |= 1 << 7;
+        const int fresh = slots & ~slots_prev;
+        slots_prev = slots;
+        if (fresh) {
+            char n[4];
+            snprintf(n, sizeof n, "%d", __builtin_ctz(fresh));
+            ui_event("pad-slot", n);
+        }
+    }
     int down = b & ~held;
     const int dirs = UP | DOWN | LEFT | RIGHT;
     Uint64 now = SDL_GetTicks();
     if (down & dirs) next_repeat = now + 400;
     else if ((b & dirs) && now >= next_repeat) down |= b & dirs, next_repeat = now + 120;
     held = b;
+    padScroll(context, SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTY) / 32768.f); // the right stick scrolls the log or page around the focus
     if (!down) return;
     Rml::Element* f = context->GetFocusElement();
     if ((down & dirs) && (!f || f == doc || f == context->GetRootElement())) {
@@ -164,7 +205,11 @@ static void pad() {
     if (down & DOWN) context->ProcessKeyDown(Rml::Input::KI_DOWN, 0);
     if (down & LEFT) context->ProcessKeyDown(Rml::Input::KI_LEFT, 0);
     if (down & RIGHT) context->ProcessKeyDown(Rml::Input::KI_RIGHT, 0);
-    if ((down & A) && f) f->Click();
+    if ((down & A) && f) {
+        // A text field: Steam's on-screen keyboard, in Game Mode (there is no other).
+        if (console && f->GetTagName() == "input") SDL_OpenURL("steam://open/keyboard");
+        f->Click();
+    }
     if (down & B) ui_event("back", "");
     if (down & LB) ui_event("page-step", "-1");
     if (down & RB) ui_event("page-step", "1");
@@ -186,20 +231,36 @@ extern "C" bool ui_frame() {
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             win_w = e.window.data1, win_h = e.window.data2;
             renderer->SetViewport(win_w, win_h);
+            setDp();
             break;
-        case SDL_EVENT_KEY_DOWN: // Enter or Space on a focused button clicks it
-            if (e.key.key == SDLK_RETURN || e.key.key == SDLK_SPACE) {
-                Rml::Element* f = context->GetFocusElement();
-                if (f && f->HasAttribute("onclick") && f->GetTagName() != "input") {
-                    f->Click();
-                    continue;
-                }
+        case SDL_EVENT_KEY_DOWN: { // Enter or Space on a focused button clicks it; Esc is back (out of a text field first)
+            if (!e.key.repeat) { // a row in Settings waiting for a key (Zig: logic.caught)
+                char n[8];
+                snprintf(n, sizeof n, "%d", (int)e.key.scancode);
+                ui_event("key-sc", n);
+            }
+            Rml::Element* f = context->GetFocusElement();
+            const bool typing = f && f->GetTagName() == "input";
+            if ((e.key.key == SDLK_RETURN || e.key.key == SDLK_SPACE) && f && f->HasAttribute("onclick") && !typing) {
+                f->Click();
+                continue;
+            }
+            if (e.key.key == SDLK_ESCAPE) {
+                if (typing) doc->Focus();
+                else ui_event("back", "");
+                continue;
+            }
+            if ((e.key.key == SDLK_UP || e.key.key == SDLK_DOWN || e.key.key == SDLK_LEFT || e.key.key == SDLK_RIGHT) && (!f || f == doc || f == context->GetRootElement())) {
+                context->ProcessKeyDown(Rml::Input::KI_TAB, 0); // the first move: focus the first control
+                continue;
             }
             break;
+        }
         }
         RmlSDL::InputEventHandler(context, window, e);
     }
     pad();
+    fitPictures(context);
     context->Update();
     glViewport(0, 0, win_w, win_h);
     glClearColor(0, 0, 0, 1);
@@ -222,6 +283,9 @@ extern "C" bool ui_frame() {
 static Rml::Element* byId(const char* id) { return doc ? doc->GetElementById(id) : nullptr; }
 
 extern "C" void ui_clipboard(const char* text) { sys->SetClipboardText(text); }
+
+// A pad is plugged in: the page shows its buttons.
+extern "C" bool win_pad() { return gamepad != nullptr; }
 
 extern "C" const char* win_gpu_name() { return gpu_name; }
 
@@ -268,4 +332,16 @@ extern "C" int win_modes(int* wh, int max) {
     for (int i = 0; modes && i < count && n < max; i++) wh[2 * n] = modes[i]->w, wh[2 * n + 1] = modes[i]->h, n++;
     SDL_free(modes);
     return n;
+}
+
+// Another launcher is open (the game's Quit to launcher starts one): true, and
+// this one quits. A lock on a file, held while this process lives; close on
+// exec, or the game it starts would hold it on. ponytail: the open one is not
+// raised (Wayland lets no app do it); it shows when the game's window closes.
+extern "C" bool win_other_instance() {
+    char p[512];
+    const char* dir = getenv("XDG_RUNTIME_DIR");
+    snprintf(p, sizeof p, "%s/otogi-xunchain.lock", dir ? dir : "/tmp");
+    int fd = open(p, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    return fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0;
 }

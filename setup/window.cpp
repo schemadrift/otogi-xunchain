@@ -176,11 +176,29 @@ static LRESULT WINAPI wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         PostQuitMessage(0);
         return 0;
-    case WM_KEYDOWN: // Enter or Space on a focused button clicks it
-        if ((wp == VK_RETURN || wp == VK_SPACE) && context) {
+    case WM_KEYDOWN: // Enter or Space on a focused button clicks it; Esc is back (out of a text field first)
+        if (!(lp & (1 << 30))) { // a row in Settings waiting for a key (Zig: logic.caught), by Windows key code, sides told apart
+            UINT vk = (UINT)wp;
+            if (vk == VK_SHIFT) vk = GetKeyState(VK_RSHIFT) & 0x8000 ? VK_RSHIFT : VK_LSHIFT;
+            if (vk == VK_CONTROL) vk = (lp & (1 << 24)) ? VK_RCONTROL : VK_LCONTROL;
+            char n[8];
+            snprintf(n, sizeof n, "%u", vk);
+            ui_event("key-vk", n);
+        }
+        if (context) {
             Rml::Element* f = context->GetFocusElement();
-            if (f && f->HasAttribute("onclick") && f->GetTagName() != "input") {
+            const bool typing = f && f->GetTagName() == "input";
+            if ((wp == VK_RETURN || wp == VK_SPACE) && f && f->HasAttribute("onclick") && !typing) {
                 f->Click();
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                if (typing) doc->Focus();
+                else ui_event("back", "");
+                return 0;
+            }
+            if (wp >= VK_LEFT && wp <= VK_DOWN && (!f || f == doc || f == context->GetRootElement())) { // the first move: focus the first control
+                context->ProcessKeyDown(Rml::Input::KI_TAB, 0);
                 return 0;
             }
         }
@@ -254,13 +272,25 @@ extern "C" bool ui_init(const wchar_t* title, int w, int h) {
 
 extern "C" bool ui_load(const char* path) {
     doc = context->LoadDocument(path);
-    if (doc) doc->Show();
-    return doc != nullptr;
+    if (!doc) return false;
+    // The console layout (no title bar): SteamOS's Game Mode, on Linux; here
+    // only for a test, OTOGI_CONSOLE=1.
+    const char* c = getenv("OTOGI_CONSOLE");
+    doc->SetClass("console", c && *c == '1');
+    doc->Show();
+    return true;
+}
+
+// A pad is plugged in: the page shows its buttons.
+extern "C" bool win_pad() {
+    XINPUT_STATE s;
+    return XInputGetState(0, &s) == ERROR_SUCCESS;
 }
 
 // ── Controller: d-pad/stick move focus, A clicks, B is "back", LB/RB switch pages
 static void pad() {
     static WORD held;
+    static bool wait = true; // at the start and after another window was active: until every button is up
     static ULONGLONG next_repeat;
     XINPUT_STATE s;
     if (XInputGetState(0, &s) != ERROR_SUCCESS) return;
@@ -271,13 +301,35 @@ static void pad() {
     if (s.Gamepad.sThumbLX < -dead) b |= XINPUT_GAMEPAD_DPAD_LEFT;
     if (s.Gamepad.sThumbLX > dead) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
     // Only while the launcher is the active window: not while playing the game.
-    if (GetForegroundWindow() != hwnd) return (void)(held = b);
+    if (GetForegroundWindow() != hwnd) return (void)(wait = true);
+    // A button still down from before (the A that quit the game) is not a press here.
+    if (wait && b) return;
+    wait = false;
+    // A pad row in Settings catches the next button (Zig: logic.pad_slots' order). Sent
+    // before the clicks below, which Zig ignores for a button it just took.
+    {
+        static int slots_prev;
+        const WORD order[16] = {XINPUT_GAMEPAD_A,         XINPUT_GAMEPAD_B,          XINPUT_GAMEPAD_X,         XINPUT_GAMEPAD_Y,         XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, 0, 0,
+                                XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_DOWN,  XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_START,         XINPUT_GAMEPAD_BACK,           XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB};
+        int slots = 0;
+        for (int i = 0; i < 16; i++) slots |= (order[i] && (s.Gamepad.wButtons & order[i]) ? 1 : 0) << i;
+        if (s.Gamepad.bLeftTrigger > 64) slots |= 1 << 6;
+        if (s.Gamepad.bRightTrigger > 64) slots |= 1 << 7;
+        const int fresh = slots & ~slots_prev;
+        slots_prev = slots;
+        if (fresh) {
+            char n[4];
+            snprintf(n, sizeof n, "%d", (int)__builtin_ctz(fresh));
+            ui_event("pad-slot", n);
+        }
+    }
     WORD down = b & ~held;
     const WORD dirs = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT;
     ULONGLONG now = GetTickCount64();
     if (down & dirs) next_repeat = now + 400;
     else if ((b & dirs) && now >= next_repeat) down |= b & dirs, next_repeat = now + 120;
     held = b;
+    padScroll(context, s.Gamepad.sThumbRY / -32768.f); // the right stick scrolls the log or page around the focus (XInput: up is positive)
     if (!down) return;
     Rml::Element* f = context->GetFocusElement();
     if ((down & dirs) && (!f || f == doc || f == context->GetRootElement())) {
@@ -302,7 +354,7 @@ extern "C" bool ui_frame() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (GetForegroundWindow() == hwnd) pad();
+    pad(); // every frame: it has to see the window lose the foreground
     if (resized && win_w > 0 && win_h > 0) {
         resized = false;
         rtv->Release();
@@ -311,6 +363,7 @@ extern "C" bool ui_frame() {
         renderer->SetViewport(win_w, win_h);
         context->SetDimensions({win_w, win_h});
     }
+    fitPictures(context);
     context->Update();
     renderer->Clear(rtv);
     renderer->BeginFrame();
@@ -369,4 +422,17 @@ extern "C" bool win_pick_folder(char* buf, int len) {
         dlg->Release();
     }
     return ok;
+}
+
+// Another launcher is open (the game's Quit to launcher starts one): bring its
+// window forward and say so, and this one quits. The mutex lasts as long as
+// this process.
+extern "C" bool win_other_instance() {
+    CreateMutexW(nullptr, FALSE, L"Local\\OtogiXUnchainLauncher");
+    if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    if (HWND w = FindWindowW(L"OtogiLauncher", nullptr)) {
+        if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+        SetForegroundWindow(w);
+    }
+    return true;
 }

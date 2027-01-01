@@ -1,6 +1,6 @@
 //! The menus' RmlUi host (src/ui.cpp) from Zig: start-up, the files it reads,
 //! the commands its on* attributes send, and markup by element id. Context 0
-//! is the settings page and metrics overlay, 1 the F1 debug menu.
+//! is the pause menu and metrics overlay, 1 the F1 debug menu.
 const std = @import("std");
 const sdl = @import("sdl");
 const host = @import("host.zig");
@@ -18,14 +18,16 @@ pub extern fn ui_typing(i: c_int) bool;
 pub extern fn ui_blur(i: c_int) void;
 pub extern fn ui_pad(i: c_int, bits: c_int) c_int;
 pub extern fn ui_focus_first(i: c_int) void;
+pub extern fn ui_focus(i: c_int, id: [*:0]const u8) void;
 pub extern fn ui_bars(id: [*:0]const u8, v: [*]const f32, n: c_int, at: c_int, max: f32) void;
 extern fn ui_frame(w: c_int, h: c_int, ratio0: f32, ratio1: f32, corner: c_int, box_w: f32, box_h: f32) void;
 pub extern fn ui_set(id: [*:0]const u8, rml: [*:0]const u8) void;
 pub extern fn ui_class(id: [*:0]const u8, class: [*:0]const u8, on: bool) void;
 pub extern fn ui_value(id: [*:0]const u8, value: [*:0]const u8) void;
 
-// The launcher's theme and heading font (build.zig), and the two documents.
+// The launcher's theme, heading font and controller picture (build.zig), and the two documents.
 const embedded = .{
+    .{ "art/pad.png", @embedFile("pad.png") },
     .{ "theme.rcss", @embedFile("theme.rcss") },
     .{ "ShipporiMinchoB1-Bold.ttf", @embedFile("ShipporiMinchoB1-Bold.ttf") },
     .{ "settings.rml", @embedFile("ui/settings.rml") },
@@ -39,6 +41,17 @@ export fn ui_file(path: [*:0]const u8, len: *usize) ?[*]const u8 {
         return e[1].ptr;
     };
     return null;
+}
+
+/// ui.cpp: an embedded PNG as premultiplied RGBA, freed with free() (RmlUi's
+/// GL3 renderer reads only TGA).
+export fn ui_png(path: [*:0]const u8, w: *c_int, h: *c_int) ?[*]u8 {
+    var len: usize = 0;
+    const data = ui_file(path, &len) orelse return null;
+    const img = @import("png").decode(std.heap.c_allocator, data[0..len]) catch return null;
+    w.* = @intCast(img.w);
+    h.* = @intCast(img.h);
+    return img.px.ptr;
 }
 
 var state: enum { off, on, failed } = .off;

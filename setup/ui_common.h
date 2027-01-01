@@ -91,10 +91,117 @@ extern "C" void ui_attr(const char* id, const char* name, const char* value) {
     if (!el->HasAttribute(name) || el->GetAttribute<Rml::String>(name, "") != value) el->SetAttribute(name, Rml::String(value));
 }
 
+// Pictures that scale (class "fit"; data-w, data-h: their size in em, an em
+// being 10dp at 1x). Every length inside them is in em, so their font size
+// scales the whole picture and it stays laid out (clicks, scrolling to the
+// focus). Each frame, before Update: the size that fits the parent's width
+// and the height of the page they scroll in, 0.75x to 1.5x; the width wins.
+// data-fill: the picture's full height in em; it gets the page's height up to
+// that (the Keyboard tab: the list under the keyboard scrolls, not the page).
+// And the hovered or focused element's data-light lights (class "lit") the
+// elements whose data-c is the same (the Keyboard tab's keys).
+static void fitPictures(Rml::Context* ctx) {
+    Rml::String light;
+    for (Rml::Element* e : {ctx->GetHoverElement(), ctx->GetFocusElement()})
+        for (; e && light.empty(); e = e->GetParentNode()) light = e->GetAttribute<Rml::String>("data-light", "");
+    const float dp = ctx->GetDensityIndependentPixelRatio();
+    for (int d = 0; d < ctx->GetNumDocuments(); d++) {
+        Rml::ElementList els;
+        ctx->GetDocument(d)->GetElementsByClassName(els, "fit");
+        for (Rml::Element* el : els) {
+            Rml::Element* parent = el->GetParentNode();
+            if (!parent || parent->GetClientWidth() <= 0) continue; // on a hidden page
+            float page = float(ctx->GetDimensions().y);
+            for (Rml::Element* p = parent; p; p = p->GetParentNode()) {
+                const auto o = p->GetComputedValues().overflow_y();
+                if (o == Rml::Style::Overflow::Auto || o == Rml::Style::Overflow::Scroll) { page = p->GetClientHeight(); break; }
+            }
+            const float w = el->GetAttribute<float>("data-w", 80) * 10 * dp, h = el->GetAttribute<float>("data-h", 40) * 10 * dp;
+            const float s = Rml::Math::Min(parent->GetClientWidth() / w, Rml::Math::Clamp(page / h, 0.75f, 1.5f));
+            const float px = Rml::Math::Round(10 * dp * s * 4) / 4;
+            if (el->GetComputedValues().font_size() != px) el->SetProperty(Rml::PropertyId::FontSize, Rml::Property(px, Rml::Unit::PX));
+            if (el->HasAttribute("data-fill")) {
+                const float fill = Rml::Math::Round(Rml::Math::Min(page - 2.6f * px, el->GetAttribute<float>("data-fill", 0) * px));
+                if (el->GetComputedValues().height().value != fill) el->SetProperty(Rml::PropertyId::Height, Rml::Property(fill, Rml::Unit::PX));
+            }
+        }
+        Rml::ElementList lit;
+        ctx->GetDocument(d)->QuerySelectorAll(lit, "[data-c]");
+        for (Rml::Element* e : lit) {
+            const bool on = !light.empty() && e->GetAttribute<Rml::String>("data-c", "") == light;
+            if (e->IsClassSet("lit") != on) e->SetClass("lit", on);
+        }
+    }
+}
+
 extern "C" void ui_class(const char* id, const char* cls, bool on) {
     if (Rml::Element* el = byId(id))
         if (el->IsClassSet(cls) != on) el->SetClass(cls, on);
 }
+
+// ── Focus for a pad: into a page, back to a list ─────────────────────────
+// The first control in `el`, not a text field (that would start typing).
+static Rml::Element* firstTabbable(Rml::Element* el) {
+    if (el->GetComputedValues().display() == Rml::Style::Display::None) return nullptr;
+    if (el->GetComputedValues().tab_index() == Rml::Style::TabIndex::Auto && !el->IsPseudoClassSet("disabled") && el->GetTagName() != "input") return el;
+    for (int i = 0; i < el->GetNumChildren(); i++)
+        if (Rml::Element* t = firstTabbable(el->GetChild(i))) return t;
+    return nullptr;
+}
+
+// Focus the first control in element `id` (or it, if it is one), with the
+// focus ring; laid out first, as it may have just been shown. Unless `force`,
+// only if the focus is the pad's or the keyboard's: a mouse click leaves it.
+extern "C" void ui_focus_in(const char* id, bool force) {
+    Rml::Element* el = byId(id);
+    if (!el) return;
+    Rml::Context* c = el->GetContext();
+    Rml::Element* f = c->GetFocusElement();
+    if (!force && !(f && f->IsPseudoClassSet("focus-visible"))) return;
+    c->Update();
+    if (Rml::Element* t = firstTabbable(el)) t->Focus(true);
+}
+
+// The focus is element `id` or inside it.
+extern "C" bool ui_focus_within(const char* id) {
+    Rml::Element* el = byId(id);
+    if (!el) return false;
+    for (Rml::Element* f = el->GetContext()->GetFocusElement(); f; f = f->GetParentNode())
+        if (f == el) return true;
+    return false;
+}
+
+// ── Scrolling for a pad: the right stick ─────────────────────────────────
+// The closest element around the focus that scrolls up and down and has room
+// that way (dir < 0: up, > 0: down, 0: either): a log, then at its end the page.
+static Rml::Element* scrollable(Rml::Context* c, float dir) {
+    for (Rml::Element* e = c->GetFocusElement(); e; e = e->GetParentNode()) {
+        const auto o = e->GetComputedValues().overflow_y();
+        if (o != Rml::Style::Overflow::Auto && o != Rml::Style::Overflow::Scroll) continue;
+        const float top = e->GetScrollTop(), room = e->GetScrollHeight() - e->GetClientHeight() - top;
+        if ((dir <= 0 && top >= 1) || (dir >= 0 && room >= 1)) return e; // whole pixels: SetScrollTop rounds
+    }
+    return nullptr;
+}
+
+// Each frame, the stick's up/down (-1 to 1, down positive): scrolls that
+// element, faster the further the stick is pushed, at most 1500 dp a second.
+static void padScroll(Rml::Context* c, float stick) {
+    static double last;
+    static float carry; // the part of a pixel not scrolled yet
+    const double now = Rml::GetSystemInterface()->GetElapsedTime();
+    const float dt = Rml::Math::Min(float(now - last), 0.1f), dead = 0.25f, push = Rml::Math::Absolute(stick); // 0.1: no jump after a pause
+    last = now;
+    Rml::Element* e = push > dead ? scrollable(c, stick) : nullptr;
+    if (!e) return (void)(carry = 0);
+    carry += (stick < 0 ? -1 : 1) * (push - dead) / (1 - dead) * 1500 * c->GetDensityIndependentPixelRatio() * dt;
+    const float whole = Rml::Math::Round(carry);
+    carry -= whole;
+    if (whole != 0) e->SetScrollTop(e->GetScrollTop() + whole);
+}
+
+// The right stick would scroll something now (the launcher's hint bar).
+extern "C" bool ui_can_scroll() { return scrollable(Rml::GetContext(0), 0) != nullptr; }
 
 // A form control's value, unless the player is typing in it.
 extern "C" void ui_value(const char* id, const char* value) {
