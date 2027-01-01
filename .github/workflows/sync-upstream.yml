@@ -1,0 +1,208 @@
+# Keep this fork's default branch in sync with the repository it was forked from.
+#
+# Triggers: daily schedule and workflow_dispatch only. No push trigger, so a
+# successful sync cannot start another sync.
+#
+# Token: GITHUB_TOKEN can push ordinary files, but GitHub rejects GITHUB_TOKEN
+# pushes that change files under .github/workflows. If upstream updates a
+# workflow file, add a repository secret named SYNC_TOKEN (classic PAT with
+# repo + workflow, or a fine-grained token with Contents and Workflows write).
+# The job uses SYNC_TOKEN when it is present and falls back to GITHUB_TOKEN.
+
+name: Sync upstream
+
+on:
+  schedule:
+    # Daily at 06:17 UTC. Off the hour to reduce GitHub scheduler load.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream default branch
+    # This workflow belongs on the fork. Skip it if the file is copied upstream.
+    if: github.repository != 'Guuzzeji/otogi-xunchain'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report token source
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -n "${SYNC_TOKEN}" ]; then
+            echo "Using SYNC_TOKEN for checkout and push."
+          else
+            echo "SYNC_TOKEN is not set; falling back to GITHUB_TOKEN."
+            echo "GITHUB_TOKEN cannot push changes under .github/workflows."
+          fi
+
+      - name: Checkout fork default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream into default branch
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FORK_REPO: ${{ github.repository }}
+          USING_GITHUB_TOKEN: ${{ secrets.SYNC_TOKEN == '' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_REPO="$(gh api "repos/${FORK_REPO}" --jq '.parent.full_name // empty')"
+          if [ -z "${UPSTREAM_REPO}" ]; then
+            echo "::error::Repository ${FORK_REPO} is not a fork; refusing to sync."
+            exit 1
+          fi
+
+          if ! UPSTREAM_JSON="$(gh api "repos/${UPSTREAM_REPO}")"; then
+            echo "::error::Upstream ${UPSTREAM_REPO} is missing or unreachable."
+            exit 1
+          fi
+
+          UPSTREAM_ARCHIVED="$(jq -r '.archived' <<< "${UPSTREAM_JSON}")"
+          UPSTREAM_BRANCH="$(jq -r '.default_branch // empty' <<< "${UPSTREAM_JSON}")"
+          if [ "${UPSTREAM_ARCHIVED}" = "true" ]; then
+            echo "::error::Upstream ${UPSTREAM_REPO} is archived; refusing to sync."
+            exit 1
+          fi
+          if [ -z "${UPSTREAM_BRANCH}" ] || [ "${UPSTREAM_BRANCH}" = "null" ]; then
+            echo "::error::Upstream ${UPSTREAM_REPO} has no default branch."
+            exit 1
+          fi
+
+          echo "Syncing ${FORK_REPO}:${DEFAULT_BRANCH} from ${UPSTREAM_REPO}:${UPSTREAM_BRANCH}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          else
+            git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          fi
+
+          git fetch --no-tags origin "${DEFAULT_BRANCH}"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          git checkout -B "${DEFAULT_BRANCH}" "origin/${DEFAULT_BRANCH}"
+
+          BEFORE="$(git rev-parse HEAD)"
+          UPSTREAM_TIP="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+
+          echo "Fork tip:     ${BEFORE}"
+          echo "Upstream tip: ${UPSTREAM_TIP}"
+
+          if git merge-base --is-ancestor "${UPSTREAM_TIP}" HEAD; then
+            echo "Fork ${DEFAULT_BRANCH} already contains upstream/${UPSTREAM_BRANCH}."
+            exit 0
+          fi
+
+          merge_in_progress() {
+            [ -f .git/MERGE_HEAD ]
+          }
+
+          abort_merge() {
+            if merge_in_progress; then
+              git merge --abort
+            fi
+          }
+
+          fail_sync() {
+            local context="$1"
+            echo "::error::${context}"
+            echo "Fork tip:     ${BEFORE}"
+            echo "Upstream tip: ${UPSTREAM_TIP}"
+            echo "Merge-base:   $(git merge-base "${BEFORE}" "${UPSTREAM_TIP}" || true)"
+            if merge_in_progress; then
+              echo "Conflicted paths:"
+              git diff --name-only --diff-filter=U || true
+            fi
+            echo "The merge was aborted. ${DEFAULT_BRANCH} was left unchanged at ${BEFORE}."
+            abort_merge
+            git reset --hard "${BEFORE}"
+            exit 1
+          }
+
+          merge_ref() {
+            local ref="$1"
+            local message="$2"
+            git merge --no-edit -m "${message}" "${ref}"
+          }
+
+          # Regular merge (not --ff-only): this fork diverges from upstream as soon
+          # as fork-only files such as this workflow exist. Merge keeps those files.
+          # Fast-forward still happens when the fork has no unique commits.
+          if merge_ref "${UPSTREAM_TIP}" "Merge ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} into ${DEFAULT_BRANCH}."; then
+            echo "Merged upstream ${UPSTREAM_TIP}."
+          else
+            conflicted="$(git diff --name-only --diff-filter=U || true)"
+            abort_merge
+            git reset --hard "${BEFORE}"
+
+            # Upstream may have rewritten commits that still have the same trees
+            # as this fork. Merge the newest such rewritten commit first so Git
+            # can see a current merge-base, then merge the upstream tip.
+            merge_base="$(git merge-base "${BEFORE}" "${UPSTREAM_TIP}" || true)"
+            rewritten_match=""
+            if [ -n "${merge_base}" ]; then
+              fork_commits="$(git rev-list "${merge_base}..${BEFORE}")"
+            else
+              fork_commits="$(git rev-list "${BEFORE}")"
+            fi
+
+            while read -r commit; do
+              [ -n "${commit}" ] || continue
+              tree="$(git rev-parse "${commit}^{tree}")"
+              match="$(git log "upstream/${UPSTREAM_BRANCH}" --format='%H %T' | awk -v t="${tree}" '$2 == t { print $1; exit }')"
+              if [ -n "${match}" ] && ! git merge-base --is-ancestor "${match}" HEAD; then
+                rewritten_match="${match}"
+                echo "Found rewritten upstream commit ${match} with the same tree as fork commit ${commit}."
+                break
+              fi
+            done <<< "${fork_commits}"
+
+            if [ -z "${rewritten_match}" ]; then
+              echo "Conflicted paths:"
+              printf '%s\n' "${conflicted}"
+              fail_sync "Merge conflict while merging upstream/${UPSTREAM_BRANCH} into ${DEFAULT_BRANCH}."
+            fi
+
+            if ! merge_ref "${rewritten_match}" "Merge rewritten upstream history ${rewritten_match} into ${DEFAULT_BRANCH}."; then
+              fail_sync "Merge conflict while recording rewritten upstream history ${rewritten_match}."
+            fi
+
+            if ! git merge-base --is-ancestor "${UPSTREAM_TIP}" HEAD; then
+              if ! merge_ref "${UPSTREAM_TIP}" "Merge ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} into ${DEFAULT_BRANCH}."; then
+                fail_sync "Merge conflict while merging upstream/${UPSTREAM_BRANCH} into ${DEFAULT_BRANCH} after recording rewritten history."
+              fi
+            fi
+          fi
+
+          AFTER="$(git rev-parse HEAD)"
+          if [ "${BEFORE}" = "${AFTER}" ]; then
+            echo "Already up to date; nothing to push."
+            exit 0
+          fi
+
+          if git diff --name-only "${BEFORE}" HEAD | grep -q '^\.github/workflows/'; then
+            echo "This sync updates GitHub Actions workflow files:"
+            git diff --name-only "${BEFORE}" HEAD -- .github/workflows
+            if [ "${USING_GITHUB_TOKEN}" = "true" ]; then
+              fail_sync "This merge updates files under .github/workflows, and GITHUB_TOKEN cannot push workflow file changes. Add a repository secret named SYNC_TOKEN with permission to write contents and workflow files, then re-run."
+            fi
+          fi
+
+          if ! git push origin "HEAD:${DEFAULT_BRANCH}"; then
+            fail_sync "Failed to push the updated ${DEFAULT_BRANCH} to origin."
+          fi
+
+          echo "Synced ${DEFAULT_BRANCH} to ${AFTER} (upstream ${UPSTREAM_TIP})."
